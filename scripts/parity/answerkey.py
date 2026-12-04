@@ -373,10 +373,13 @@ def read_key(path: Path) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """Headers and answers out of a key file.
 
     A published key is the shards concatenated, so headers appear throughout it,
-    not just on line one. Objects are headers, arrays are answers.
+    not just on line one. Objects are headers, arrays are answers. When shards
+    declare per-shard ``count`` values, the returned header carries their sum.
     """
     header: dict[str, Any] = {}
     entries: list[tuple[str, str]] = []
+    declared = 0
+    saw_count = False
     with path.open() as fh:
         for line in fh:
             line = line.strip()
@@ -390,9 +393,14 @@ def read_key(path: Path) -> tuple[dict[str, Any], list[tuple[str, str]]]:
                 ):
                     msg = f"{path.name} mixes shards from different builds"
                     raise ValueError(msg)
-                header = row
+                if "count" in row:
+                    declared += row["count"]
+                    saw_count = True
+                header = dict(row)
             else:
                 entries.append((row[0], row[1]))
+    if saw_count:
+        header["count"] = declared
     return header, entries
 
 
@@ -406,6 +414,9 @@ def verify(
     workers = workers or mp.cpu_count()
     path = Path(key)
     files = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
+    if not files:
+        typer.echo(f"no .jsonl key files found in {path}", err=True)
+        raise typer.Exit(2)
     manifest = json.loads(MANIFEST.read_text())
 
     entries: list[tuple[str, str]] = []
@@ -417,7 +428,20 @@ def verify(
         if strict_artifact and header["artifact_blake3"] != manifest["artifact_blake3"]:
             typer.echo("key was built against a different artifact — rebuild it or pass --no-strict-artifact", err=True)
             raise typer.Exit(2)
+        if "count" in header and header["count"] != len(part):
+            typer.echo(
+                f"{f.name} header declares {header['count']:,} entries, but file has {len(part):,}",
+                err=True,
+            )
+            raise typer.Exit(2)
         entries.extend(part)
+    if not entries:
+        typer.echo(f"key {path} contains 0 entries", err=True)
+        raise typer.Exit(2)
+    dups = _duplicate_vins(entries)
+    if dups:
+        typer.echo(f"key {path} contains {len(dups):,} duplicate VIN(s) (e.g. {dups[0]})", err=True)
+        raise typer.Exit(2)
 
     started = time.time()
     oracle_failures = sum(1 for _, h in entries if h.startswith(UNANSWERED))

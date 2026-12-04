@@ -10,20 +10,11 @@ dynamic = ["version"]
 dependencies = []
 license = "MIT"
 
-[project.optional-dependencies]
-# Only the `ultravin` command needs typer; the library imports nothing outside
-# the standard library. `pip install 'ultravin[cli]'` for the command.
-cli = [
-    "typer",
-]
-
 [project.scripts]
-ultravin = "ultravin._entry:main"
+ultravin = "ultravin.cli:main"
 
 [dependency-groups]
 dev = [
-    # The tests and scripts run the CLI, so a plain `uv sync` installs it too.
-    "ultravin[cli]",
     "maturin>=1.7,<2",
     # psycopg-binary is wheel-only and trails new CPython releases; the marker
     # keeps prerelease-Python CI rows syncable. Lift it when cp315 wheels ship.
@@ -40,6 +31,9 @@ dev = [
     "pytest-xdist>=3.8.0",
     "ruff",
     "ty",
+    # The scripts' CLIs (scripts/coverage.py, scripts/parity, scripts/bench). The
+    # shipped `ultravin` command is Rust and needs nothing.
+    "typer",
 ]
 
 [project.urls]

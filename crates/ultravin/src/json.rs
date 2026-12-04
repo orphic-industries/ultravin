@@ -2,7 +2,6 @@
 //! escaped once per database; each result writes its variable fields into one
 //! buffer.
 
-use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -12,11 +11,74 @@ pub(crate) struct ElementJson {
     before_value: Vec<u8>,
     before_attribute: Vec<u8>,
     before_source: Vec<u8>,
+    /// Pre-escaped `"<variable>":` prefix for flat JSON output.
+    flat_key: Vec<u8>,
     default: std::sync::OnceLock<(Option<i64>, Vec<u8>)>,
 }
 
 fn value(out: &mut Vec<u8>, value: impl serde::Serialize) {
     serde_json::to_writer(out, &value).expect("decode fields are infallibly serializable");
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn write_i64(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    write_u64(out, n.unsigned_abs());
+}
+
+#[inline]
+fn write_i32(out: &mut Vec<u8>, n: i32) {
+    write_i64(out, i64::from(n));
+}
+
+#[inline]
+fn write_opt_i32(out: &mut Vec<u8>, v: Option<i32>) {
+    match v {
+        Some(n) => write_i32(out, n),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn write_opt_i64(out: &mut Vec<u8>, v: Option<i64>) {
+    match v {
+        Some(n) => write_i64(out, n),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn write_bool(out: &mut Vec<u8>, v: bool) {
+    out.extend_from_slice(if v { b"true" } else { b"false" });
+}
+
+#[inline]
+fn write_i32_slice(out: &mut Vec<u8>, values: &[i32]) {
+    out.push(b'[');
+    for (i, &n) in values.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        write_i32(out, n);
+    }
+    out.push(b']');
 }
 
 /// JSON only escapes ASCII control characters, quote and backslash. Inspect
@@ -64,11 +126,16 @@ impl ElementJson {
         before_source.extend_from_slice(b",\"decode\":");
         string(&mut before_source, public_decode(db, e).unwrap());
         before_source.extend_from_slice(b",\"source\":");
+        let mut flat_key = Vec::new();
+        string(&mut flat_key, db.s(e.name.to_native()));
+        flat_key.push(b':');
+
         Self {
             default: std::sync::OnceLock::new(),
             before_value,
             before_attribute,
             before_source,
+            flat_key,
         }
     }
     /// Keep one complete "Not Applicable" default per element. Its timestamp
@@ -95,9 +162,9 @@ const NULL_PROVENANCE: &[u8] =
     b",\"pattern_id\":null,\"vin_schema_id\":null,\"keys\":\"\",\"created_on\":";
 const NULL_WMI: &[u8] = b",\"wmi_id\":null,\"to_be_qced\":false}";
 
-/// Append `result` to `out` as the JSON object `serde_json` writes for it.
-/// `db` is the database that decoded it.
-pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
+/// Write the shared header prefix of a full or flat result object, ending right
+/// before `,"elements":[` or `,"attributes":{`.
+fn write_header(result: &DecodeResult<'_>, out: &mut Vec<u8>) {
     out.extend_from_slice(VIN_KEY);
     string(out, &result.vin);
     out.extend_from_slice(b",\"wmi\":");
@@ -105,13 +172,19 @@ pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>)
     out.extend_from_slice(b",\"descriptor\":");
     string(out, &result.descriptor);
     out.extend_from_slice(b",\"model_year\":");
-    value(out, result.model_year);
+    write_opt_i32(out, result.model_year);
     out.extend_from_slice(b",\"error_codes\":");
-    value(out, &result.error_codes);
+    write_i32_slice(out, &result.error_codes);
     out.extend_from_slice(b",\"check_digit_valid\":");
-    value(out, result.check_digit_valid);
+    write_bool(out, result.check_digit_valid);
     out.extend_from_slice(b",\"corrected_vin\":");
     string(out, &result.corrected_vin);
+}
+
+/// Append `result` to `out` as the JSON object `serde_json` writes for it.
+/// `db` is the database that decoded it.
+pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
+    write_header(result, out);
     out.extend_from_slice(b",\"elements\":[");
     for (n, it) in result.elements.iter().enumerate() {
         if n != 0 {
@@ -141,25 +214,67 @@ pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>)
         string(out, &it.source);
         if null_provenance {
             out.extend_from_slice(NULL_PROVENANCE);
-            value(out, it.created_on);
+            write_opt_i64(out, it.created_on);
             out.extend_from_slice(NULL_WMI);
             continue;
         }
         out.extend_from_slice(b",\"pattern_id\":");
-        value(out, it.pattern_id);
+        write_opt_i32(out, it.pattern_id);
         out.extend_from_slice(b",\"vin_schema_id\":");
-        value(out, it.vin_schema_id);
+        write_opt_i32(out, it.vin_schema_id);
         out.extend_from_slice(b",\"keys\":");
         string(out, &it.keys);
         out.extend_from_slice(b",\"created_on\":");
-        value(out, it.created_on);
+        write_opt_i64(out, it.created_on);
         out.extend_from_slice(b",\"wmi_id\":");
-        value(out, it.wmi_id);
+        write_opt_i32(out, it.wmi_id);
         out.extend_from_slice(b",\"to_be_qced\":");
-        value(out, it.to_be_qced);
+        write_bool(out, it.to_be_qced);
         out.push(b'}');
     }
     out.extend_from_slice(b"]}");
+}
+
+/// Append `result` to `out` in the [`FlatResult`](crate::FlatResult) JSON shape
+/// without allocating intermediate `FlatResult` strings or running `serde_json`.
+pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
+    if !db.unique_public_variables() {
+        serde_json::to_writer(out, &db.flatten(result))
+            .expect("FlatResult is infallibly serializable");
+        return;
+    }
+    write_header(result, out);
+    out.extend_from_slice(b",\"attributes\":{");
+    let elements = &result.elements[..];
+    let mut i = 0;
+    let mut first_attr = true;
+    while i < elements.len() {
+        let e = &elements[i];
+        let id = e.element_id;
+        if !first_attr {
+            out.push(b',');
+        }
+        first_attr = false;
+        out.extend_from_slice(&db.element_json(id).flat_key);
+        if crate::tables::is_exempt(id) {
+            out.push(b'[');
+            string(out, &e.value);
+            i += 1;
+            while i < elements.len() && elements[i].element_id == id {
+                out.push(b',');
+                string(out, &elements[i].value);
+                i += 1;
+            }
+            out.push(b']');
+        } else {
+            string(out, &e.value);
+            i += 1;
+            while i < elements.len() && elements[i].element_id == id {
+                i += 1;
+            }
+        }
+    }
+    out.extend_from_slice(b"}}");
 }
 
 /// [`encode_into`] a new string.
@@ -169,114 +284,163 @@ pub(crate) fn encode(db: &Db, result: &DecodeResult<'_>) -> String {
     String::from_utf8(out).expect("JSON strings and literals are UTF-8")
 }
 
+/// [`encode_flat_into`] a new string.
+pub(crate) fn encode_flat(db: &Db, result: &DecodeResult<'_>) -> String {
+    let mut out = Vec::with_capacity(result.elements.len() * 48 + 256);
+    encode_flat_into(db, result, &mut out);
+    String::from_utf8(out).expect("JSON strings and literals are UTF-8")
+}
+
 /// How every JSON object of a result begins, full or flat.
 const VIN_KEY: &[u8] = b"{\"vin\":";
 
 /// Result ids whose text a stream worker remembers across its batches.
 const REMEMBERED: usize = 256;
 
-/// One object of a batch call's JSON, `text[start..end]` for a row decoded
-/// for itself. A row sharing another row's result writes `{"vin":`, its own
-/// `vin`, then that row's text from `rest`, just past its `vin`.
-pub(crate) struct Row {
-    vin: Option<Vin>,
+/// One cached row's text held in a worker's memo table across batches.
+struct CachedRow {
     text: Arc<Vec<u8>>,
+    rest: usize,
+    end: usize,
+}
+
+/// One batch's JSON rows, sharing a small table of text chunks (`texts`) so
+/// individual rows carry no `Arc` and incur zero atomic refcount traffic during
+/// `Rows::of` and `join`.
+pub(crate) struct BatchRows {
+    texts: Vec<Arc<Vec<u8>>>,
+    rows: Vec<(usize, RowEntry)>,
+    /// Total serialized bytes including one trailing delimiter byte per row.
+    total_bytes: usize,
+    /// When all rows occupy a contiguous input range `start..start+rows.len()`
+    /// in order, `Some(start)` lets `join` skip per-row offset scatter/scan.
+    contiguous_start: Option<usize>,
+}
+
+impl BatchRows {
+    /// Wrap independently encoded direct-path rows as a single `BatchRows`.
+    pub(crate) fn from_whole(rows: Vec<(usize, Vec<u8>)>) -> Self {
+        let mut texts = Vec::with_capacity(rows.len());
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut total_bytes = 0usize;
+        let first = rows.first().map(|&(idx, _)| idx);
+        let mut contiguous = first.is_some();
+        for (pos, (index, bytes)) in rows.into_iter().enumerate() {
+            if let Some(start) = first {
+                if index != start + pos {
+                    contiguous = false;
+                }
+            }
+            let text_idx = texts.len();
+            let end = bytes.len();
+            total_bytes += end + 1;
+            texts.push(Arc::new(bytes));
+            entries.push((
+                index,
+                RowEntry {
+                    vin: None,
+                    text_idx,
+                    start: 0,
+                    rest: 0,
+                    end,
+                },
+            ));
+        }
+        Self {
+            texts,
+            rows: entries,
+            total_bytes,
+            contiguous_start: contiguous.then(|| first.unwrap()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+/// One object in a [`BatchRows`]: either `texts[text_idx][start..end]` directly,
+/// or `vin.prefixed()` (`{"vin":` + quoted `vin`) + `texts[text_idx][rest..end]`
+/// when sharing another vehicle's encoded body.
+struct RowEntry {
+    vin: Option<Vin>,
+    text_idx: usize,
     start: usize,
     rest: usize,
     end: usize,
 }
 
-impl Row {
-    /// The row of `result` whose whole object is `text`.
-    pub(crate) fn whole(result: &DecodeResult<'_>, text: Vec<u8>) -> Self {
-        let end = text.len();
-        Self::within(result, Arc::new(text), 0..end)
-    }
-
-    /// The row of `result` whose whole object is `text[span]`.
-    fn within(result: &DecodeResult<'_>, text: Arc<Vec<u8>>, span: Range<usize>) -> Self {
-        let rest = span.start + VIN_KEY.len() + Vin::new(&result.vin).as_bytes().len();
-        debug_assert_eq!(&text[span.start..span.start + VIN_KEY.len()], VIN_KEY);
-        debug_assert_eq!(
-            &text[span.start + VIN_KEY.len()..rest],
-            Vin::new(&result.vin).as_bytes()
-        );
-        Self {
-            vin: None,
-            text,
-            start: span.start,
-            rest,
-            end: span.end,
-        }
-    }
-
-    /// A row of `result` that shares this row's text after the `vin`.
-    fn sharing(&self, result: &DecodeResult<'_>) -> Self {
-        Self {
-            vin: Some(Vin::new(&result.vin)),
-            ..self.text_only()
-        }
-    }
-
-    /// This row's text, for sharing.
-    fn text_only(&self) -> Self {
-        Self {
-            vin: None,
-            text: Arc::clone(&self.text),
-            ..*self
-        }
-    }
-
-    /// The object after its `vin`.
-    fn after_vin(&self) -> &[u8] {
-        &self.text[self.rest..self.end]
-    }
-
+impl RowEntry {
+    #[inline]
     fn len(&self) -> usize {
         match &self.vin {
             None => self.end - self.start,
-            Some(vin) => VIN_KEY.len() + vin.as_bytes().len() + self.end - self.rest,
+            Some(vin) => vin.prefixed().len() + self.end - self.rest,
         }
     }
 
-    /// Write the row and then `end` into `out`, exactly its length plus one.
-    fn write(&self, out: &mut [MaybeUninit<u8>], end: u8) {
-        let (out, last) = out.split_at_mut(out.len() - 1);
-        last[0].write(end);
-        let Some(vin) = &self.vin else {
-            out.write_copy_of_slice(&self.text[self.start..self.end]);
-            return;
-        };
-        let (key, out) = out.split_at_mut(VIN_KEY.len());
-        key.write_copy_of_slice(VIN_KEY);
-        let (quoted, out) = out.split_at_mut(vin.as_bytes().len());
-        quoted.write_copy_of_slice(vin.as_bytes());
-        out.write_copy_of_slice(self.after_vin());
+    /// Write the row and then `end_byte` into `dst`, returning the pointer
+    /// immediately past `end_byte`. Caller must guarantee at least
+    /// `self.len() + 1` writable bytes at `dst`.
+    #[inline]
+    unsafe fn write_to(&self, texts: &[Arc<Vec<u8>>], dst: *mut u8, end_byte: u8) -> *mut u8 {
+        let text = texts[self.text_idx].as_slice();
+        match &self.vin {
+            None => {
+                let slice = &text[self.start..self.end];
+                std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+                let after = dst.add(slice.len());
+                *after = end_byte;
+                after.add(1)
+            }
+            Some(vin) => {
+                let prefix = vin.prefixed();
+                std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                let cur = dst.add(prefix.len());
+                let tail = &text[self.rest..self.end];
+                std::ptr::copy_nonoverlapping(tail.as_ptr(), cur, tail.len());
+                let after = cur.add(tail.len());
+                *after = end_byte;
+                after.add(1)
+            }
+        }
     }
 }
 
-/// A `vin` as a JSON string, in place when it is short.
+/// `{"vin":` followed by a JSON-quoted `vin`, stored inline for ordinary ASCII lengths.
 enum Vin {
-    Short(u8, [u8; 30]),
+    Short(u8, [u8; 36]),
     Long(Box<[u8]>),
 }
 
 impl Vin {
     fn new(vin: &str) -> Self {
         let bytes = vin.as_bytes();
-        if bytes.len() <= 28 && !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
-            let mut short = [0; 30];
-            short[0] = b'"';
-            short[1..=bytes.len()].copy_from_slice(bytes);
-            short[bytes.len() + 1] = b'"';
-            return Self::Short(bytes.len() as u8 + 2, short);
+        let (words, tail) = bytes.as_chunks::<8>();
+        let clean = bytes.len() <= 27
+            && !words.iter().any(|w| {
+                let word = u64::from_ne_bytes(*w);
+                (word & 0x8080_8080_8080_8080) != 0 || needs_escape(word)
+            })
+            && !tail
+                .iter()
+                .any(|&b| !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\');
+        if clean {
+            let mut short = [0u8; 36];
+            short[..7].copy_from_slice(VIN_KEY);
+            short[7] = b'"';
+            short[8..8 + bytes.len()].copy_from_slice(bytes);
+            short[8 + bytes.len()] = b'"';
+            return Self::Short((bytes.len() + 9) as u8, short);
         }
-        let mut quoted = Vec::new();
-        string(&mut quoted, vin);
-        Self::Long(quoted.into_boxed_slice())
+        let mut prefixed = Vec::with_capacity(VIN_KEY.len() + bytes.len() + 2);
+        prefixed.extend_from_slice(VIN_KEY);
+        string(&mut prefixed, vin);
+        Self::Long(prefixed.into_boxed_slice())
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    #[inline]
+    fn prefixed(&self) -> &[u8] {
         match self {
             Self::Short(len, bytes) => &bytes[..usize::from(*len)],
             Self::Long(bytes) => bytes,
@@ -302,14 +466,18 @@ pub(crate) struct Rows {
 
 /// A worker's text of [`REMEMBERED`] result ids, and a buffer to encode in.
 struct Memo {
-    table: Box<[Option<(u64, Row)>]>,
+    table: Box<[Option<(u64, CachedRow)>]>,
     scratch: Vec<u8>,
 }
 
 /// Where a batch row's text comes from.
 enum Source {
-    /// A row of an earlier batch with its id.
-    Earlier(Row),
+    /// A row of an earlier batch with its id (`text_idx` into `BatchRows::texts`).
+    Earlier {
+        text_idx: usize,
+        rest: usize,
+        end: usize,
+    },
     /// Encoded by this row, at this span of the batch's text.
     Encoded(Range<usize>),
     /// The same as this earlier row of the batch.
@@ -318,6 +486,19 @@ enum Source {
 
 /// A scratch buffer larger than this is not kept for the next batch.
 pub(crate) const MAX_SCRATCH: usize = 16 << 20;
+
+fn intern_text(texts: &mut Vec<Arc<Vec<u8>>>, text: &Arc<Vec<u8>>) -> usize {
+    if let Some(pos) = texts
+        .iter()
+        .rposition(|existing| Arc::ptr_eq(existing, text))
+    {
+        pos
+    } else {
+        let idx = texts.len();
+        texts.push(Arc::clone(text));
+        idx
+    }
+}
 
 impl Rows {
     fn take(&self) -> Memo {
@@ -341,22 +522,29 @@ impl Rows {
 
     /// Each row of `batch` with its input index; `encode` appends a whole
     /// object, `vin` first. The batch's new text is one allocation of its
-    /// own size that its rows share.
+    /// own size that its rows share without per-row `Arc` clones.
     pub(crate) fn of(
         &self,
         batch: &NativeBatch<'_, '_>,
         encode: impl Fn(&DecodeResult<'_>, &mut Vec<u8>),
-    ) -> Vec<(usize, Row)> {
+    ) -> BatchRows {
         let ids = batch.result_ids();
         let mut memo = self.take();
         // The ids this batch encoded, each with its row.
         let mut here = [(u64::MAX, 0); 64];
+        let mut texts: Vec<Arc<Vec<u8>>> = Vec::new();
         let mut sources = Vec::with_capacity(batch.len());
+        let mut encoded_any = false;
         for (row, result) in batch.iter().enumerate() {
             let id = ids.get(row).copied();
             let repeat = id.and_then(|id| Some(here[id as usize % 64]).filter(|h| h.0 == id));
             let source = if let Some(earlier) = id.and_then(|id| remembered(&memo.table, id)) {
-                Source::Earlier(earlier.sharing(result))
+                let text_idx = intern_text(&mut texts, &earlier.text);
+                Source::Earlier {
+                    text_idx,
+                    rest: earlier.rest,
+                    end: earlier.end,
+                }
             } else if let Some((_, first)) = repeat {
                 Source::Repeat(first)
             } else {
@@ -365,32 +553,87 @@ impl Rows {
                 if let Some(id) = id {
                     here[id as usize % 64] = (id, row);
                 }
+                encoded_any = true;
                 Source::Encoded(start..memo.scratch.len())
             };
             sources.push(source);
         }
         // One exact copy of the batch's text: cheaper than spare capacity.
-        let text = Arc::new(memo.scratch.clone());
-        let mut out: Vec<(usize, Row)> = Vec::with_capacity(batch.len());
+        let own_idx = if encoded_any {
+            let idx = texts.len();
+            texts.push(Arc::new(memo.scratch.clone()));
+            idx
+        } else {
+            0
+        };
+        let mut out: Vec<(usize, RowEntry)> = Vec::with_capacity(batch.len());
+        let mut total_bytes = 0usize;
+        let mut first_index: Option<usize> = None;
+        let mut contiguous = true;
         let rows = batch.input_indices().zip(batch.iter()).zip(sources);
         for (row, ((index, result), source)) in rows.enumerate() {
+            match first_index {
+                None => first_index = Some(index),
+                Some(start) if index != start + row => contiguous = false,
+                Some(_) => {}
+            }
             let built = match source {
-                Source::Earlier(row) => row,
-                Source::Repeat(first) => out[first].1.sharing(result),
+                Source::Earlier {
+                    text_idx,
+                    rest,
+                    end,
+                } => RowEntry {
+                    vin: Some(Vin::new(&result.vin)),
+                    text_idx,
+                    start: 0,
+                    rest,
+                    end,
+                },
+                Source::Repeat(first) => {
+                    let first_entry = &out[first].1;
+                    RowEntry {
+                        vin: Some(Vin::new(&result.vin)),
+                        text_idx: first_entry.text_idx,
+                        start: 0,
+                        rest: first_entry.rest,
+                        end: first_entry.end,
+                    }
+                }
                 Source::Encoded(span) => {
-                    let built = Row::within(result, Arc::clone(&text), span);
+                    let vin_bytes = Vin::new(&result.vin);
+                    let rest = span.start + vin_bytes.prefixed().len();
+                    debug_assert_eq!(&texts[own_idx][span.start..rest], vin_bytes.prefixed());
                     if let Some(&id) = ids.get(row) {
                         if reusable(result) {
-                            memo.table[id as usize % REMEMBERED] = Some((id, built.text_only()));
+                            memo.table[id as usize % REMEMBERED] = Some((
+                                id,
+                                CachedRow {
+                                    text: Arc::clone(&texts[own_idx]),
+                                    rest,
+                                    end: span.end,
+                                },
+                            ));
                         }
                     }
-                    built
+                    RowEntry {
+                        vin: None,
+                        text_idx: own_idx,
+                        start: span.start,
+                        rest,
+                        end: span.end,
+                    }
                 }
             };
+            total_bytes += built.len() + 1;
             out.push((index, built));
         }
         self.put(memo);
-        out
+        BatchRows {
+            texts,
+            rows: out,
+            total_bytes,
+            contiguous_start: contiguous.then_some(first_index).flatten(),
+        }
     }
 }
 
@@ -417,15 +660,13 @@ pub(crate) fn lines_into(
         let vin = Vin::new(&result.vin);
         if slot.0 == id {
             let (rest, end) = (slot.1, slot.2);
-            out.extend_from_slice(VIN_KEY);
-            out.extend_from_slice(vin.as_bytes());
+            out.extend_from_slice(vin.prefixed());
             out.extend_from_within(rest..end);
         } else {
             let start = out.len();
             encode(result, out);
-            let rest = start + VIN_KEY.len() + vin.as_bytes().len();
-            debug_assert_eq!(&out[start..start + VIN_KEY.len()], VIN_KEY);
-            debug_assert_eq!(&out[start + VIN_KEY.len()..rest], vin.as_bytes());
+            let rest = start + vin.prefixed().len();
+            debug_assert_eq!(&out[start..rest], vin.prefixed());
             *slot = (id, rest, out.len());
         }
         out.push(b'\n');
@@ -433,7 +674,7 @@ pub(crate) fn lines_into(
 }
 
 /// The text `table` remembers for `id`.
-fn remembered(table: &[Option<(u64, Row)>], id: u64) -> Option<&Row> {
+fn remembered(table: &[Option<(u64, CachedRow)>], id: u64) -> Option<&CachedRow> {
     match &table[id as usize % REMEMBERED] {
         Some((seen, row)) if *seen == id => Some(row),
         _ => None,
@@ -444,28 +685,84 @@ fn remembered(table: &[Option<(u64, Row)>], id: u64) -> Option<&Row> {
 /// input order, or with `lines` as one object per line, each ending in a
 /// newline. Every index below the row count must appear exactly once. The
 /// decoder pool copies a batch's rows into place, then frees their text.
-pub(crate) fn join(batches: Vec<Vec<(usize, Row)>>, lines: bool) -> String {
+pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
     use rayon::prelude::*;
 
-    let rows = batches.iter().map(Vec::len).sum::<usize>();
+    batches.retain(|b| !b.rows.is_empty());
+    let rows = batches.iter().map(BatchRows::len).sum::<usize>();
     if rows == 0 {
         return if lines { String::new() } else { "[]".into() };
     }
-    // Each row's offset in the output: first its length, then the sum of
-    // the lengths before it.
-    let mut at = vec![usize::MAX; rows];
-    for &(index, ref row) in batches.iter().flatten() {
-        assert_eq!(at[index], usize::MAX, "input {index} has two rows");
-        at[index] = row.len() + 1;
-    }
     let open = usize::from(!lines);
+
+    // Fast path: when input was already sorted, every batch covers a
+    // contiguous input-index range. Sort the ~200 batches by start index and
+    // compute batch offsets in O(num_batches) instead of allocating and
+    // prefix-summing a per-row offset table.
+    if batches.len() > 1 && batches.iter().all(|b| b.contiguous_start.is_some()) {
+        batches.sort_unstable_by_key(|b| b.contiguous_start.unwrap());
+        let mut cursor = 0usize;
+        let mut tiles = true;
+        for b in &batches {
+            if b.contiguous_start != Some(cursor) {
+                tiles = false;
+                break;
+            }
+            cursor += b.len();
+        }
+        if tiles && cursor == rows {
+            let mut batch_starts = Vec::with_capacity(batches.len());
+            let mut len = open;
+            for b in &batches {
+                batch_starts.push(len);
+                len += b.total_bytes;
+            }
+            let mut out = Vec::<u8>::with_capacity(len);
+            let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+            crate::install_batch_work(|| {
+                batches
+                    .into_par_iter()
+                    .zip(batch_starts.into_par_iter())
+                    .for_each(|(batch, start_off)| {
+                        let mut dst = base.at(start_off);
+                        for (index, row) in &batch.rows {
+                            let end = match (lines, *index + 1 == rows) {
+                                (true, _) => b'\n',
+                                (false, false) => b',',
+                                (false, true) => b']',
+                            };
+                            // SAFETY: batches tile `0..rows` with disjoint byte spans
+                            // `start_off..start_off + batch.total_bytes` inside `open..len`.
+                            dst = unsafe { row.write_to(&batch.texts, dst, end) };
+                        }
+                    });
+            });
+            if !lines {
+                out.spare_capacity_mut()[0].write(b'[');
+            }
+            // SAFETY: every byte in `0..len` was written above.
+            unsafe { out.set_len(len) };
+            debug_assert!(std::str::from_utf8(&out).is_ok());
+            // SAFETY: every row and delimiter is valid UTF-8.
+            return unsafe { String::from_utf8_unchecked(out) };
+        }
+    }
+
+    // General path (unsorted input or single batch): compute exact offset per row.
+    let mut at = vec![usize::MAX; rows];
+    for batch in &batches {
+        for &(index, ref row) in &batch.rows {
+            assert_eq!(at[index], usize::MAX, "input {index} has two rows");
+            at[index] = row.len() + 1;
+        }
+    }
     let mut len = open;
     for offset in &mut at {
         len += std::mem::replace(offset, len);
     }
     let mut out = Vec::<u8>::with_capacity(len);
-    let base = Base(out.spare_capacity_mut().as_mut_ptr());
-    let write = |(index, row): (usize, Row)| {
+    let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+    let write_row = |texts: &[Arc<Vec<u8>>], index: usize, row: &RowEntry| {
         let end = match (lines, index + 1 == rows) {
             (true, _) => b'\n',
             (false, false) => b',',
@@ -474,13 +771,23 @@ pub(crate) fn join(batches: Vec<Vec<(usize, Row)>>, lines: bool) -> String {
         // SAFETY: every index below `rows` has one row (checked above), so
         // the spans `at[index]..at[index] + row.len() + 1` tile `open..len`
         // without overlap, inside the capacity, and nothing else uses them.
-        let place = unsafe { std::slice::from_raw_parts_mut(base.at(at[index]), row.len() + 1) };
-        row.write(place, end);
+        let _ = unsafe { row.write_to(texts, base.at(at[index]), end) };
     };
     crate::install_batch_work(|| {
-        batches.into_par_iter().for_each(|batch| {
-            batch.into_par_iter().with_min_len(64).for_each(write);
-        });
+        if batches.len() == 1 {
+            let batch = &batches[0];
+            batch.rows.par_chunks(64).for_each(|chunk| {
+                for (index, row) in chunk {
+                    write_row(&batch.texts, *index, row);
+                }
+            });
+        } else {
+            batches.into_par_iter().for_each(|batch| {
+                for (index, row) in &batch.rows {
+                    write_row(&batch.texts, *index, row);
+                }
+            });
+        }
     });
     if !lines {
         out.spare_capacity_mut()[0].write(b'[');
@@ -493,9 +800,184 @@ pub(crate) fn join(batches: Vec<Vec<(usize, Row)>>, lines: bool) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+/// Encoding classification of a JSON batch built for Python, letting the Python
+/// binding route pure-ASCII and Latin-1 outputs straight to CPython's
+/// `PyUnicode_DecodeASCII` / `PyUnicode_DecodeLatin1` fast paths instead of
+/// single-threaded UTF-8 decoding.
+#[doc(hidden)]
+pub enum JsonEncoding {
+    Ascii(String),
+    Latin1(Vec<u8>),
+    Utf8(String),
+}
+
+/// Classify a valid UTF-8 byte slice: `0` = ASCII (`<= 0x7F`), `1` = Latin-1
+/// (`<= 0xFF`), `2` = contains code points `> 0xFF`.
+pub(crate) fn classify_utf8(bytes: &[u8]) -> u8 {
+    let mut kind = 0u8;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for w in words {
+        if (u64::from_ne_bytes(*w) & 0x8080_8080_8080_8080) != 0 {
+            for &b in w {
+                if b >= 0xC4 {
+                    return 2;
+                }
+            }
+            kind = 1;
+        }
+    }
+    for &b in tail {
+        if b >= 0xC4 {
+            return 2;
+        }
+        if b >= 0x80 {
+            kind = 1;
+        }
+    }
+    kind
+}
+
+/// Transcode valid UTF-8 whose code points are all `<= 0xFF` into Latin-1 bytes
+/// (`1 byte == 1 code point`), in parallel across the decoder pool.
+fn utf8_to_latin1_parallel(text: &str) -> Vec<u8> {
+    use rayon::prelude::*;
+
+    let bytes = text.as_bytes();
+    const CHUNK: usize = 2 << 20;
+    if bytes.len() <= CHUNK {
+        let mut out = Vec::with_capacity(bytes.len());
+        transcode_latin1_slice(bytes, &mut out);
+        return out;
+    }
+    // Split on UTF-8 codepoint boundaries.
+    let mut bounds = Vec::with_capacity(bytes.len() / CHUNK + 2);
+    bounds.push(0);
+    let mut pos = CHUNK;
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80 {
+            pos += 1;
+        }
+        if pos < bytes.len() {
+            bounds.push(pos);
+        }
+        pos = pos.saturating_add(CHUNK);
+    }
+    bounds.push(bytes.len());
+    let spans: Vec<&[u8]> = bounds.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+    let chunks: Vec<Vec<u8>> = crate::install_batch_work(|| {
+        spans
+            .into_par_iter()
+            .map(|slice| {
+                let mut part = Vec::with_capacity(slice.len());
+                transcode_latin1_slice(slice, &mut part);
+                part
+            })
+            .collect()
+    });
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut starts = Vec::with_capacity(chunks.len());
+    let mut cursor = 0usize;
+    for chunk in &chunks {
+        starts.push(cursor);
+        cursor += chunk.len();
+    }
+    let mut out = Vec::<u8>::with_capacity(total);
+    let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+    crate::install_batch_work(|| {
+        chunks
+            .into_par_iter()
+            .zip(starts.into_par_iter())
+            .for_each(|(part, start)| {
+                // SAFETY: each chunk owns its disjoint slice `start..start + part.len()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(part.as_ptr(), base.at(start), part.len());
+                }
+            });
+    });
+    // SAFETY: every byte in `0..total` was written above.
+    unsafe { out.set_len(total) };
+    out
+}
+
+fn transcode_latin1_slice(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    let mut run_start = 0;
+    while i < bytes.len() {
+        // Fast-skip 8 ASCII bytes at a time.
+        while i + 8 <= bytes.len() {
+            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if (word & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            i += 8;
+        }
+        while i < bytes.len() && bytes[i] < 0x80 {
+            i += 1;
+        }
+        if i > run_start {
+            out.extend_from_slice(&bytes[run_start..i]);
+        }
+        if i < bytes.len() {
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            debug_assert!(b0 == 0xC2 || b0 == 0xC3);
+            out.push(((b0 & 0x03) << 6) | (b1 & 0x3F));
+            i += 2;
+            run_start = i;
+        }
+    }
+}
+
+impl BatchRows {
+    /// Maximum UTF-8 encoding width among the bytes this batch can emit:
+    /// `0` = ASCII, `1` = Latin-1, `2` = wider UTF-8. Only inspects the
+    /// deduplicated `texts` buffers and any non-inline `Vin::Long` values.
+    fn max_encoding_kind(&self) -> u8 {
+        let mut kind = 0u8;
+        for text in &self.texts {
+            kind = kind.max(classify_utf8(text));
+            if kind == 2 {
+                return 2;
+            }
+        }
+        for (_, row) in &self.rows {
+            if let Some(Vin::Long(bytes)) = &row.vin {
+                kind = kind.max(classify_utf8(bytes));
+                if kind == 2 {
+                    return 2;
+                }
+            }
+        }
+        kind
+    }
+}
+
+/// [`join`] paired with its [`JsonEncoding`] for Python, avoiding an extra pass
+/// over the joined output buffer when pure ASCII.
+pub(crate) fn join_for_python(batches: Vec<BatchRows>, lines: bool) -> JsonEncoding {
+    use rayon::prelude::*;
+
+    let kind = if batches.len() <= 1 {
+        batches.first().map_or(0, BatchRows::max_encoding_kind)
+    } else {
+        crate::install_batch_work(|| {
+            batches
+                .par_iter()
+                .map(BatchRows::max_encoding_kind)
+                .reduce(|| 0, u8::max)
+        })
+    };
+    let text = join(batches, lines);
+    match kind {
+        0 => JsonEncoding::Ascii(text),
+        1 => JsonEncoding::Latin1(utf8_to_latin1_parallel(&text)),
+        _ => JsonEncoding::Utf8(text),
+    }
+}
+
 /// The start of an output buffer the decoder pool writes rows into.
 #[derive(Clone, Copy)]
-struct Base(*mut MaybeUninit<u8>);
+struct Base(*mut u8);
 
 // SAFETY: threads write through it only to disjoint spans (see `join`).
 unsafe impl Send for Base {}
@@ -503,7 +985,8 @@ unsafe impl Sync for Base {}
 
 impl Base {
     /// The byte at `offset`, whose span the caller writes alone.
-    fn at(self, offset: usize) -> *mut MaybeUninit<u8> {
+    #[inline]
+    fn at(self, offset: usize) -> *mut u8 {
         self.0.wrapping_add(offset)
     }
 }
@@ -680,10 +1163,16 @@ mod tests {
         for vin in vins {
             for year in [None, Some(1980), Some(2003), Some(2026), Some(0)] {
                 let decode = || crate::decode_items(db, &vin, 1_788_739_200_000_000, 2026, year);
+                let full = decode().full();
                 assert_eq!(
-                    encode(db, &decode().full()),
-                    serde_json::to_string(&decode().full()).unwrap(),
+                    encode(db, &full),
+                    serde_json::to_string(&full).unwrap(),
                     "{vin:?}, {year:?}"
+                );
+                assert_eq!(
+                    encode_flat(db, &full),
+                    serde_json::to_string(&db.flatten(&full)).unwrap(),
+                    "flat {vin:?}, {year:?}"
                 );
             }
         }
@@ -732,5 +1221,30 @@ mod tests {
             format!("[{}]", parts.join(","))
         );
         assert_eq!(crate::decode_batch_json(&[], None), "[]");
+    }
+
+    #[test]
+    fn classify_and_transcode_latin1_handles_all_code_points_and_chunk_boundaries() {
+        assert_eq!(classify_utf8(b""), 0);
+        assert_eq!(classify_utf8(b"1HGCM82633A004352"), 0);
+        assert_eq!(classify_utf8("Ü".as_bytes()), 1);
+        assert_eq!(classify_utf8("1234567890½".as_bytes()), 1);
+        assert_eq!(classify_utf8("hello – world".as_bytes()), 2);
+        assert_eq!(classify_utf8("😀".as_bytes()), 2);
+
+        let all_latin1: String = (0u8..=255u8).map(char::from).collect();
+        assert_eq!(classify_utf8(all_latin1.as_bytes()), 1);
+        let transcoded = utf8_to_latin1_parallel(&all_latin1);
+        assert_eq!(transcoded, (0u8..=255u8).collect::<Vec<u8>>());
+
+        // Exercise parallel chunk splitting across a 2-byte UTF-8 boundary (> 2 MiB).
+        let mut big = "a".repeat((2 << 20) - 1);
+        big.push('Ü');
+        big.push_str(&"b".repeat(1024));
+        big.push('½');
+        assert_eq!(classify_utf8(big.as_bytes()), 1);
+        let big_latin1 = utf8_to_latin1_parallel(&big);
+        let expected: Vec<u8> = big.chars().map(|c| c as u8).collect();
+        assert_eq!(big_latin1, expected);
     }
 }

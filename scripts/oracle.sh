@@ -120,22 +120,28 @@ case "$cmd" in
     ;;
   pool-load)
     dump="${1:?$(usage)}"
-    tmp="$(mktemp -t vpic-dump-XXXXXX.sql)"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/vpic-dump-XXXXXX")"
+    logdir="$(mktemp -d "${TMPDIR:-/tmp}/vpic-load-XXXXXX")"
+    trap 'rm -rf "$tmp" "$logdir"' EXIT
     echo "extracting $dump -> $tmp ..."
     dump_sql "$dump" | fast_procs > "$tmp"
     echo "loading all 5 oracles in parallel ..."
     pids=()
+    svcs=()
     for svc in $POOL; do
-      ( docker compose exec -T "$svc" "${PSQL_LOAD[@]}" < "$tmp" >/dev/null && echo "  loaded $svc" ) &
+      ( docker compose exec -T "$svc" "${PSQL_LOAD[@]}" < "$tmp" >"$logdir/$svc.log" 2>&1 && echo "  loaded $svc" ) &
       pids+=("$!")
+      svcs+=("$svc")
     done
     failed=0
-    for pid in "${pids[@]}"; do
-      wait "$pid" || failed=1
+    for i in "${!pids[@]}"; do
+      if ! wait "${pids[$i]}"; then
+        echo "  FAILED loading ${svcs[$i]}:" >&2
+        tail -n 20 "$logdir/${svcs[$i]}.log" >&2 || true
+        failed=1
+      fi
     done
-    rm -f "$tmp"
-    if [ "$failed" != 0 ]; then
-      echo "pool-load: at least one oracle failed to load (see the psql errors above)" >&2
+    if [ "$failed" -ne 0 ]; then
       exit 1
     fi
     for svc in $POOL; do

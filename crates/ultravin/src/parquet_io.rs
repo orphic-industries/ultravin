@@ -23,14 +23,15 @@
 //! column per thread. Reading, decoding and the two writers each run on their
 //! own threads.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::hash::BuildHasher;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use arrow_array::builder::{ArrayBuilder, StringBuilder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
     cast::AsArray, Array, ArrayRef, Int32Array, RecordBatch, RecordBatchReader, UInt64Array,
@@ -41,7 +42,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 
 use crate::adaptive::BatchFeedback;
@@ -413,7 +414,7 @@ pub fn open_chunks_auto_at(
     let feedback = BatchFeedback::new_predictive(
         BatchFormat::Columnar,
         memory_bytes,
-        rayon::current_num_threads(),
+        crate::predictor::worker_count(),
     )
     .map_err(|e| ParquetError::Config(e.to_string()))?;
     open_chunks_impl(src, opts, now_micros, Some(feedback))
@@ -459,7 +460,7 @@ impl ParquetChunkIter {
             return Ok(false);
         };
         let reader_batch_size = if self.feedback.is_some() {
-            8_192
+            65_536
         } else {
             self.opts.batch_size.max(1)
         };
@@ -561,16 +562,13 @@ impl ParquetChunkIter {
         };
         let rows = input.num_rows();
         let decoder = &self.state.as_ref().expect("a file is open").decoder;
+        let mut working_bytes = 0usize;
         let output = feedback.decode(rows, || {
             let output = decoder.decode_batch(&input)?;
-            let output_bytes = decoder.batch_working_bytes(&output);
-            Ok::<_, ParquetError>((output, output_bytes))
+            working_bytes = decoder.batch_working_bytes(&output);
+            Ok::<_, ParquetError>((output, working_bytes))
         })?;
-        feedback.observe_total(
-            rows,
-            started.elapsed(),
-            decoder.batch_working_bytes(&output),
-        );
+        feedback.observe_total(rows, started.elapsed(), working_bytes);
         Ok(Some(output))
     }
 }
@@ -695,10 +693,20 @@ impl ParquetSink {
         row_group: usize,
         feedback: Option<BatchFeedback>,
     ) -> Result<Self, ParquetError> {
-        let props = WriterProperties::builder()
+        let mut builder = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
-            .set_max_row_group_row_count(Some(row_group.max(1)))
-            .build();
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_max_row_group_row_count(Some(row_group.max(1)));
+        // The first column is the passthrough VIN column: VINs are almost all
+        // distinct, so dictionary encoding builds and then discards a full hash
+        // table on every row group (same optimization as `decode_compact`).
+        if let Some(first) = schema.fields().first() {
+            if first.data_type() == &DataType::Utf8 {
+                builder = builder
+                    .set_column_dictionary_enabled(ColumnPath::from(first.name().as_str()), false);
+            }
+        }
+        let props = builder.build();
         Self::with_props(schema, dst, props, feedback)
     }
 
@@ -710,12 +718,27 @@ impl ParquetSink {
     ) -> Result<Self, ParquetError> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+        let destination_permissions = std::fs::metadata(dst)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.permissions());
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let (tmp, out) = (0..100)
             .find_map(|_| {
                 let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let tmp = parent.join(format!(".ultravin-{}-{nonce}.tmp", std::process::id()));
-                match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                let token = RandomState::new().hash_one(nonce);
+                let tmp = parent.join(format!(".ultravin-{}-{token:016x}.tmp", std::process::id()));
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                if let Some(perms) = &destination_permissions {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    // Restrict the temp file at open time to match the file it
+                    // replaces so restricted (e.g. 0o600) outputs are never
+                    // world-readable during writes; keep owner rw until close.
+                    opts.mode((perms.mode() & 0o777) | 0o600);
+                }
+                match opts.open(&tmp) {
                     Ok(file) => Some(Ok((tmp, file))),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
                     Err(e) => Some(Err(ParquetError::Io(format!("{}: {e}", tmp.display())))),
@@ -728,10 +751,6 @@ impl ParquetSink {
                 )))
             })?;
         let tmp = TempOutput(tmp);
-        let destination_permissions = std::fs::metadata(dst)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.permissions());
         let writer = ArrowWriter::try_new(out, schema, Some(props))
             .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
         Ok(Self {
@@ -745,29 +764,72 @@ impl ParquetSink {
 
     /// Write every batch, then install the finished file at `dst`; returns the
     /// rows written. Any error leaves `dst` untouched and removes the temp file.
+    /// Encoded row groups (~1-2 MiB compressed) flush to disk on a scoped
+    /// background thread so file writes overlap with decoding the next batch.
     pub fn write_all(
         self,
         batches: impl Iterator<Item = Result<RecordBatch, ParquetError>>,
     ) -> Result<usize, ParquetError> {
         let io =
             |e: parquet::errors::ParquetError| ParquetError::Io(format!("writing row group: {e}"));
-        let (file, factory) = self.writer.into_serialized_writer().map_err(io)?;
-        let mut file = RowGroups::new(file, factory);
-        let mut rows = 0usize;
-        for batch in batches {
-            let batch = batch?;
-            rows += batch.num_rows();
-            let started = Instant::now();
-            file.write(&batch).map_err(io)?;
-            if let Some(feedback) = &self.feedback {
-                file.flush()
-                    .map_err(|e| ParquetError::Io(format!("flushing row group: {e}")))?;
-                feedback.add_output_time(started.elapsed());
+        let (mut serialized, factory) = self.writer.into_serialized_writer().map_err(io)?;
+        let max_rows = serialized
+            .properties()
+            .max_row_group_row_count()
+            .unwrap_or(usize::MAX);
+        debug_assert!(serialized.properties().max_row_group_bytes().is_none());
+        let tmp_path = &self.tmp.0;
+        let rows = std::thread::scope(|scope| -> Result<usize, ParquetError> {
+            let (tx, rx) = mpsc::sync_channel::<Vec<ArrowColumnChunk>>(1);
+            let writer_thread = scope.spawn(move || -> WriteResult<()> {
+                for chunks in rx {
+                    let mut group = serialized.next_row_group()?;
+                    for chunk in chunks {
+                        chunk.append_to_row_group(&mut group)?;
+                    }
+                    group.close()?;
+                }
+                serialized.close().map(drop)
+            });
+            let mut groups = RowGroups::new(factory, max_rows, tx);
+            let mut rows = 0usize;
+            let mut encode_res: Result<(), ParquetError> = Ok(());
+            for batch in batches {
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(e) => {
+                        encode_res = Err(e);
+                        break;
+                    }
+                };
+                rows += batch.num_rows();
+                let started = Instant::now();
+                let step = if let Some(feedback) = &self.feedback {
+                    let r = groups.write_and_flush(&batch);
+                    feedback.add_output_time(started.elapsed());
+                    r
+                } else {
+                    groups.write(&batch)
+                };
+                if let Err(e) = step {
+                    encode_res = Err(io(e));
+                    break;
+                }
             }
-        }
-        let tmp = &self.tmp.0;
-        file.close()
-            .map_err(|e| ParquetError::Io(format!("finalizing {}: {e}", tmp.display())))?;
+            if encode_res.is_ok() {
+                if let Err(e) = groups.flush() {
+                    encode_res = Err(io(e));
+                }
+            }
+            drop(groups);
+            let write_res = writer_thread
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            encode_res?;
+            write_res
+                .map_err(|e| ParquetError::Io(format!("finalizing {}: {e}", tmp_path.display())))?;
+            Ok(rows)
+        })?;
         Written::new(self.tmp, self.dst, self.destination_permissions)?.install()?;
         Ok(rows)
     }
@@ -879,9 +941,10 @@ impl Drop for TempOutput {
 /// same order as under `ArrowWriter`, so its pages are the same, and so are
 /// the row groups, cut at the same rows.
 struct RowGroups {
-    file: parquet::file::writer::SerializedFileWriter<File>,
     factory: parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory,
     max_rows: usize,
+    next_group: usize,
+    tx: mpsc::SyncSender<Vec<ArrowColumnChunk>>,
     /// The open row group's column writers and its rows so far.
     open: Option<(Vec<ArrowColumnWriter>, usize)>,
 }
@@ -890,37 +953,93 @@ type WriteResult<T> = Result<T, parquet::errors::ParquetError>;
 
 impl RowGroups {
     fn new(
-        file: parquet::file::writer::SerializedFileWriter<File>,
         factory: parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory,
+        max_rows: usize,
+        tx: mpsc::SyncSender<Vec<ArrowColumnChunk>>,
     ) -> Self {
-        // `ArrowWriter` also cuts row groups by size when asked to; no sink is.
-        debug_assert!(file.properties().max_row_group_bytes().is_none());
         Self {
-            max_rows: file
-                .properties()
-                .max_row_group_row_count()
-                .unwrap_or(usize::MAX),
-            file,
             factory,
+            max_rows,
+            next_group: 0,
+            tx,
             open: None,
         }
+    }
+
+    fn send_group(&mut self, chunks: Vec<WriteResult<ArrowColumnChunk>>) -> WriteResult<()> {
+        let ready: Vec<ArrowColumnChunk> = chunks.into_iter().collect::<WriteResult<_>>()?;
+        self.tx.send(ready).map_err(|_| {
+            parquet::errors::ParquetError::General("parquet file writer thread stopped".into())
+        })
     }
 
     /// [`ArrowWriter::write`]: split a batch at the row-group limit, and close
     /// the group that reaches it.
     fn write(&mut self, batch: &RecordBatch) -> WriteResult<()> {
-        let rows = batch.num_rows();
-        if rows == 0 {
-            return Ok(());
-        }
-        let buffered = self.open.as_ref().map_or(0, |(_, rows)| *rows);
-        if buffered + rows > self.max_rows {
+        let total = batch.num_rows();
+        let mut offset = 0;
+        while offset < total {
+            let buffered = self.open.as_ref().map_or(0, |(_, rows)| *rows);
+            let remaining = total - offset;
             let fits = self.max_rows - buffered;
-            self.write(&batch.slice(0, fits))?;
-            return self.write(&batch.slice(fits, rows - fits));
+            let take = remaining.min(fits);
+            debug_assert!(take > 0);
+            if offset == 0 && take == total {
+                self.write_chunk(batch)?;
+            } else {
+                self.write_chunk(&batch.slice(offset, take))?;
+            }
+            offset += take;
+        }
+        Ok(())
+    }
+
+    /// [`ArrowWriter::write`] followed immediately by [`Self::flush`]: when a
+    /// whole row group arrives in one batch (the adaptive mode and exact
+    /// row-group chunks), creating, writing, and closing each column in one
+    /// parallel pass halves barrier overhead and keeps column writers hot.
+    fn write_and_flush(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        if self.open.is_none() && batch.num_rows() > 0 && batch.num_rows() <= self.max_rows {
+            return self.write_single_row_group(batch);
+        }
+        self.write(batch)?;
+        self.flush()
+    }
+
+    fn write_single_row_group(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        let group_idx = self.next_group;
+        self.next_group += 1;
+        let writers = self.factory.create_column_writers(group_idx)?;
+        let schema = batch.schema();
+        if writers.len() == schema.fields().len() {
+            let num_rows = batch.num_rows();
+            let active: Vec<bool> = batch
+                .columns()
+                .iter()
+                .map(|c| c.null_count() < num_rows)
+                .collect();
+            let chunks = by_column_balanced(writers, &active, |i, mut writer| {
+                for leaf in compute_leaves(schema.field(i), batch.column(i))? {
+                    writer.write(&leaf)?;
+                }
+                writer.close()
+            });
+            self.send_group(chunks)
+        } else {
+            self.open = Some((writers, 0));
+            self.write_chunk(batch)?;
+            self.flush()
+        }
+    }
+
+    fn write_chunk(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        let rows = batch.num_rows();
+        if self.open.is_none() && rows == self.max_rows {
+            return self.write_single_row_group(batch);
         }
         if self.open.is_none() {
-            let group = self.file.flushed_row_groups().len();
+            let group = self.next_group;
+            self.next_group += 1;
             self.open = Some((self.factory.create_column_writers(group)?, 0));
         }
         let (writers, buffered) = self.open.as_mut().expect("a row group is open");
@@ -950,23 +1069,13 @@ impl RowGroups {
     }
 
     /// Close the open row group, if any: its columns finish in parallel and
-    /// are appended in schema order.
+    /// are sent in schema order to the file writer thread.
     fn flush(&mut self) -> WriteResult<()> {
         let Some((writers, _)) = self.open.take() else {
             return Ok(());
         };
         let chunks = by_column(writers, |_, writer| writer.close());
-        let mut group = self.file.next_row_group()?;
-        for chunk in chunks {
-            chunk?.append_to_row_group(&mut group)?;
-        }
-        group.close()?;
-        Ok(())
-    }
-
-    fn close(mut self) -> WriteResult<()> {
-        self.flush()?;
-        self.file.close().map(drop)
+        self.send_group(chunks)
     }
 }
 
@@ -983,6 +1092,53 @@ fn by_column<X: Send, R: Send>(items: Vec<X>, work: impl Fn(usize, X) -> R + Syn
         let mut shares: Vec<Vec<(usize, X)>> = (0..threads).map(|_| Vec::new()).collect();
         for (i, item) in items.into_iter().enumerate() {
             shares[i % threads].push((i, item));
+        }
+        let shares: Vec<std::sync::Mutex<Vec<(usize, X)>>> =
+            shares.into_iter().map(std::sync::Mutex::new).collect();
+        let mut done: Vec<(usize, R)> = rayon::broadcast(|thread| {
+            let share = std::mem::take(
+                &mut *shares[thread.index()]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            share
+                .into_iter()
+                .map(|(i, item)| (i, work(i, item)))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        done.sort_unstable_by_key(|&(i, _)| i);
+        done.into_iter().map(|(_, result)| result).collect()
+    })
+}
+
+/// Like [`by_column`], but splits active (non-null) and all-null columns
+/// separately across threads in deterministic order so a thread is never
+/// stuck with a cluster of heavy columns while another only writes nulls.
+/// Column 0 (the wide plain-encoded VIN column) counts as two active slots.
+fn by_column_balanced<X: Send, R: Send>(
+    items: Vec<X>,
+    active: &[bool],
+    work: impl Fn(usize, X) -> R + Sync,
+) -> Vec<R> {
+    crate::install_batch_work(|| {
+        let threads = rayon::current_num_threads();
+        let mut shares: Vec<Vec<(usize, X)>> = (0..threads).map(|_| Vec::new()).collect();
+        let mut active_slot = 0usize;
+        let mut null_slot = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            let bucket = if active[i] {
+                let b = active_slot % threads;
+                active_slot += if i == 0 { 2 } else { 1 };
+                b
+            } else {
+                let b = null_slot % threads;
+                null_slot += 1;
+                b
+            };
+            shares[bucket].push((i, item));
         }
         let shares: Vec<std::sync::Mutex<Vec<(usize, X)>>> =
             shares.into_iter().map(std::sync::Mutex::new).collect();
@@ -1169,20 +1325,39 @@ impl CompactInput {
     }
 }
 
-/// A directory, or a file that starts with parquet's magic.
+/// A directory, or a file bounded by parquet's leading and trailing `PAR1`
+/// magic (at least 12 bytes: header magic, 4-byte footer length, footer magic).
+/// Checking both ends avoids misidentifying a text VIN file whose first VIN
+/// happens to begin with `PAR1`.
 fn is_parquet(src: &Path) -> Result<bool, ParquetError> {
     if src.is_dir() {
         return Ok(true);
     }
-    let mut magic = [0u8; 4];
-    match File::open(src).and_then(|mut file| file.read_exact(&mut magic)) {
-        Ok(()) => Ok(&magic == b"PAR1"),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+    let mut file = match File::open(src) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(ParquetError::Io(format!("{}: not found", src.display())))
+            return Err(ParquetError::Io(format!("{}: not found", src.display())));
         }
-        Err(e) => Err(ParquetError::Io(format!("{}: {e}", src.display()))),
+        Err(e) => return Err(ParquetError::Io(format!("{}: {e}", src.display()))),
+    };
+    let mut magic = [0u8; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) if &magic == b"PAR1" => {}
+        Ok(()) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(ParquetError::Io(format!("{}: {e}", src.display()))),
     }
+    let len = file
+        .metadata()
+        .map_err(|e| ParquetError::Io(format!("{}: {e}", src.display())))?
+        .len();
+    if len < 12 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-4))
+        .and_then(|_| file.read_exact(&mut magic))
+        .map_err(|e| ParquetError::Io(format!("{}: {e}", src.display())))?;
+    Ok(&magic == b"PAR1")
 }
 
 /// A text file read as one VIN per line; a `\r` before the `\n` is dropped.
@@ -1198,8 +1373,11 @@ struct TextLines {
 impl TextLines {
     /// The next `rows` lines, fewer at the end, `None` after it.
     fn next(&mut self, rows: usize) -> Result<Option<ArrayRef>, ParquetError> {
-        let mut vins = StringBuilder::with_capacity(rows, rows * 17);
-        while vins.len() < rows {
+        let mut values = Vec::<u8>::with_capacity(rows * 17);
+        let mut offsets = Vec::<i32>::with_capacity(rows + 1);
+        offsets.push(0);
+        let mut count = 0usize;
+        while count < rows {
             let rest = &self.buf[self.pos..];
             let end = match memchr::memchr(b'\n', rest) {
                 Some(end) => end,
@@ -1212,13 +1390,34 @@ impl TextLines {
             };
             let line = &rest[..end];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = std::str::from_utf8(line)
-                .map_err(|_| ParquetError::Io(format!("line {} is not UTF-8", self.line + 1)))?;
-            vins.append_value(line);
+            if !line.is_ascii() && std::str::from_utf8(line).is_err() {
+                return Err(ParquetError::Io(format!(
+                    "line {} is not UTF-8",
+                    self.line + 1
+                )));
+            }
+            values.extend_from_slice(line);
+            let next_off = i32::try_from(values.len()).map_err(|_| {
+                ParquetError::Io("a text chunk exceeded 2 GiB of VIN bytes".to_string())
+            })?;
+            offsets.push(next_off);
+            count += 1;
             self.line += 1;
             self.pos += (end + 1).min(rest.len());
         }
-        Ok((vins.len() > 0).then(|| Arc::new(vins.finish()) as ArrayRef))
+        if count == 0 {
+            return Ok(None);
+        }
+        // SAFETY: every appended line was validated as ASCII or UTF-8 and
+        // `offsets` rise monotonically from 0 to `values.len()`.
+        let array = unsafe {
+            arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
+                values.into(),
+                None,
+            )
+        };
+        Ok(Some(Arc::new(array) as ArrayRef))
     }
 
     fn fill(&mut self) -> Result<(), ParquetError> {
@@ -1363,6 +1562,7 @@ fn compact(
     let props = |row_group: usize| {
         WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_max_row_group_row_count(Some(row_group))
     };
     // VINs are all distinct: a dictionary would only be built to be dropped.
@@ -1459,29 +1659,48 @@ fn compact_chunks(
     feeds: &Feeds,
 ) -> Result<(), ParquetError> {
     let stopped = || ParquetError::Io("a compact output writer stopped".to_string());
+    let db = Db::embedded();
+    let table =
+        crate::result_cache::Table::new(crate::result_cache::configured_entries_capped(2_048));
     for chunk in chunks {
         let CompactChunk { vins, years } = chunk?;
-        let inputs: Vec<&str> = vins
-            .as_string::<i32>()
-            .iter()
-            .map(|vin| vin.unwrap_or(""))
-            .collect();
+        let vin_arr = vins.as_string::<i32>();
+        let inputs: Vec<&str> = if vin_arr.null_count() == 0 {
+            let bytes = vin_arr.values().as_slice();
+            let offsets = vin_arr.value_offsets();
+            let mut out = Vec::with_capacity(vin_arr.len());
+            for pair in offsets.windows(2) {
+                // SAFETY: `StringArray` values between consecutive offsets are valid UTF-8.
+                out.push(unsafe {
+                    std::str::from_utf8_unchecked(&bytes[pair[0] as usize..pair[1] as usize])
+                });
+            }
+            out
+        } else {
+            vin_arr.iter().map(|vin| vin.unwrap_or("")).collect()
+        };
         let years: Option<Vec<Option<i32>>> =
             years.map(|years| years.as_primitive::<Int32Type>().iter().collect());
         let years = years.as_deref();
         let mut ids = vec![0u64; inputs.len()];
         let mut sent = true;
-        let convert = |batch: &NativeBatch<'_, 'static>| vehicles.gather(batch, years);
-        Db::embedded()
-            .batch_stream_at(&inputs, years, now_micros, convert, |batch, gathered| {
+        let convert = |batch: &mut NativeBatch<'_, 'static>| vehicles.gather(batch, years);
+        db.batch_stream_with_table_at(
+            &inputs,
+            years,
+            now_micros,
+            &table,
+            convert,
+            |batch, gathered| {
                 for (index, &id) in batch.input_indices().zip(batch.result_ids()) {
                     ids[index] = id;
                 }
                 if let Some(gathered) = gathered {
                     sent &= feeds.vehicles.send(Ok(gathered)).is_ok();
                 }
-            })
-            .map_err(|e| ParquetError::Io(e.to_string()))?;
+            },
+        )
+        .map_err(|e| ParquetError::Io(e.to_string()))?;
         drop(inputs);
         if !sent {
             return Err(stopped());
@@ -2842,15 +3061,34 @@ mod tests {
             let got = scratch.join("row_groups.parquet");
             let writer =
                 ArrowWriter::try_new(File::create(&got).unwrap(), schema, Some(props())).unwrap();
-            let (file, factory) = writer.into_serialized_writer().unwrap();
-            let mut groups = RowGroups::new(file, factory);
-            for (batch, flush) in &batches {
-                groups.write(batch).unwrap();
-                if *flush {
-                    groups.flush().unwrap();
+            let (mut file, factory) = writer.into_serialized_writer().unwrap();
+            let max_rows = file
+                .properties()
+                .max_row_group_row_count()
+                .unwrap_or(usize::MAX);
+            std::thread::scope(|scope| {
+                let (tx, rx) = mpsc::sync_channel::<Vec<ArrowColumnChunk>>(1);
+                let handle = scope.spawn(move || -> WriteResult<()> {
+                    for chunks in rx {
+                        let mut group = file.next_row_group()?;
+                        for chunk in chunks {
+                            chunk.append_to_row_group(&mut group)?;
+                        }
+                        group.close()?;
+                    }
+                    file.close().map(drop)
+                });
+                let mut groups = RowGroups::new(factory, max_rows, tx);
+                for (batch, flush) in &batches {
+                    groups.write(batch).unwrap();
+                    if *flush {
+                        groups.flush().unwrap();
+                    }
                 }
-            }
-            groups.close().unwrap();
+                groups.flush().unwrap();
+                drop(groups);
+                handle.join().unwrap().unwrap();
+            });
             let (expected, got) = (
                 std::fs::read(expected).unwrap(),
                 std::fs::read(got).unwrap(),
@@ -2931,5 +3169,29 @@ mod tests {
             Err(ParquetError::Io(m)) => assert!(m.contains("not found"), "{m}"),
             other => panic!("expected a missing source to fail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn text_file_starting_with_par1_is_not_misdetected_as_parquet() {
+        let dir = Scratch::new();
+        let src = dir.join("vins.txt");
+        std::fs::write(&src, "PAR12345678901234\n").unwrap();
+        assert!(!is_parquet(&src).unwrap());
+    }
+
+    #[test]
+    fn small_row_groups_on_large_batch_do_not_overflow_stack() {
+        let dir = Scratch::new();
+        let dst = dir.join("out.parquet");
+        let rows = vec![Some(HONDA); 2_000];
+        let input = batch(vec![utf8("vin", &rows)]);
+        let sink = ParquetSink::create(input.schema(), &dst, 1).unwrap();
+        assert_eq!(sink.write_all(std::iter::once(Ok(input))).unwrap(), 2_000);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&dst).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let read_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(read_rows, 2_000);
     }
 }

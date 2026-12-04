@@ -45,20 +45,20 @@ The wheel is abi3 (`pyo3/abi3-py310`): one wheel per platform serves Python
 (`manylinux_2_28`) and macOS arm64. The crate is pure Rust (blake3 uses its
 `pure` feature), so every cross target builds with the default cross-gcc.
 
-A bare install of the wheel brings no dependency. The `ultravin` command needs
-the `cli` extra, which adds `typer`.
+A bare install of the wheel brings no dependency. The `ultravin` command is
+Rust inside the extension, so the bare install runs it.
 
 ## Build and check a wheel locally
 
 ```bash
 make build-wheel        # wheel lands in target/wheels/
-make wheel-smoke        # installs it into throwaway venvs and decodes
-pip install 'target/wheels/ultravin-0.0.0-<platform>.whl[cli]'
+make wheel-smoke        # installs it into a throwaway venv and decodes
+pip install target/wheels/ultravin-0.0.0-<platform>.whl
 ultravin version
 ```
 
-`make wheel-smoke` runs `scripts/wheel_smoke.py` in two stages. It first checks
-that the bare install has no `typer` and decodes a VIN. It then installs the
-`cli` extra and checks that the `ultravin` console script decodes a VIN.
+`make wheel-smoke` runs `scripts/wheel_smoke.py`. It installs the wheel into a
+throwaway venv, decodes VINs through the library, and checks that the
+`ultravin` console script decodes a VIN.
 
 To take a new NHTSA month, see [DATA_REFRESH.md](DATA_REFRESH.md).
