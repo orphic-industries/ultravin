@@ -986,7 +986,7 @@ impl Db {
                 return Err(format!("WMI {wmi} has no {table}"));
             }
             let tag = crate::tables::tag_of_table(table)
-                .ok_or_else(|| format!("{table} is not a lookup table"))?;
+                .expect("manufacturer and vehicletype are lookup tables");
             match self.lookup(tag, id) {
                 Some(name) if !name.trim().is_empty() => Ok(name),
                 _ => Err(format!("WMI {wmi} names {table} {id}, which has no name")),
@@ -1014,10 +1014,9 @@ impl Db {
                 .wmi_vinschema_for(row.id.to_native())
                 .iter()
                 .map(|link| {
-                    let to = link.yearto.to_native();
                     (
                         link.yearfrom.to_native(),
-                        (to != crate::tables::NULL_I32).then_some(to),
+                        crate::opt_i32(link.yearto.to_native()),
                     )
                 });
             let filed_years = merge_year_spans(spans).map_err(|(first, last)| {
