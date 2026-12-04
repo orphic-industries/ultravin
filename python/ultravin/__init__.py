@@ -20,11 +20,14 @@ from ultravin._ultravin import (
     decode_json,
     decode_stream,
     generate,
+    lookup,
+    models,
     pairwise,
     predict_batch_size,
     provenance,
     seeded,
     sweep,
+    wmis,
 )
 
 #: Variable names whose `attributes` value is always a list, even at length one —
@@ -48,11 +51,14 @@ __all__ = [
     "decode_json",
     "decode_stream",
     "generate",
+    "lookup",
+    "models",
     "pairwise",
     "predict_batch_size",
     "provenance",
     "seeded",
     "sweep",
+    "wmis",
 ]
 
 
