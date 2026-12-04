@@ -308,16 +308,27 @@ impl ArrowDecoder {
     }
 
     /// Estimate buffers owned by one decode batch without charging a zero-copy
-    /// passthrough slice for the full upstream allocation it references.
+    /// passthrough slice for the full upstream allocation it references, and
+    /// counting buffers shared across all-null columns only once.
     pub fn batch_working_bytes(&self, output: &RecordBatch) -> usize {
         let rows = output.num_rows();
         let passthrough = 1 + usize::from(self.year_idx.is_some());
-        let owned: usize = output
-            .columns()
-            .iter()
-            .skip(passthrough)
-            .map(|column| column.get_array_memory_size())
-            .sum();
+        let mut seen = crate::hash::IntSet::<usize>::default();
+        let mut owned = 0usize;
+        for column in output.columns().iter().skip(passthrough) {
+            let data = column.to_data();
+            for buf in data.buffers() {
+                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+                    owned += buf.len();
+                }
+            }
+            if let Some(nulls) = data.nulls() {
+                let buf = nulls.buffer();
+                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+                    owned += buf.len();
+                }
+            }
+        }
         let vin = output.column(0).as_string::<i32>();
         let offsets = vin.value_offsets();
         let vin_values = offsets
@@ -343,12 +354,21 @@ impl ArrowDecoder {
                 batch.num_columns()
             )));
         }
-        let vin_arr = cast(batch.column(self.vin_idx), &DataType::Utf8)
-            .map_err(|e| ArrowError::Io(format!("casting VIN column: {e}")))?;
+        let vin_col = batch.column(self.vin_idx);
+        let vin_arr = if vin_col.data_type() == &DataType::Utf8 {
+            vin_col.clone()
+        } else {
+            cast(vin_col, &DataType::Utf8)
+                .map_err(|e| ArrowError::Io(format!("casting VIN column: {e}")))?
+        };
         let vin = vin_arr.as_string::<i32>();
-        let vins: Vec<&str> = (0..vin.len())
-            .map(|i| if vin.is_null(i) { "" } else { vin.value(i) })
-            .collect();
+        let vins: Vec<&str> = if vin.null_count() == 0 {
+            (0..vin.len()).map(|i| vin.value(i)).collect()
+        } else {
+            (0..vin.len())
+                .map(|i| if vin.is_null(i) { "" } else { vin.value(i) })
+                .collect()
+        };
 
         // The caller-year column is cast once and reused: the kernel reads it and
         // the passthrough emits it, both as Int32.
@@ -381,7 +401,14 @@ impl ArrowDecoder {
 
 /// Arrow storage is the final owner of the text. Borrowed lookup values go
 /// directly into its byte buffer rather than through one String per cell.
+/// Starts as `Empty` so all-null columns (~two thirds of a wide schema) never
+/// allocate builders, null bitmaps, or offset buffers.
 enum ArrowColumn {
+    Empty {
+        dtype: IdsDType,
+        capacity: usize,
+        rows: usize,
+    },
     Str(StringBuilder),
     Int(Int64Builder),
     Float(Float64Builder),
@@ -389,15 +416,32 @@ enum ArrowColumn {
 
 impl ArrowColumn {
     fn new(dtype: IdsDType, rows: usize) -> Self {
-        match dtype {
-            IdsDType::Str => Self::Str(StringBuilder::with_capacity(rows, 0)),
-            IdsDType::Int => Self::Int(Int64Builder::with_capacity(rows)),
-            IdsDType::Float => Self::Float(Float64Builder::with_capacity(rows)),
+        Self::Empty {
+            dtype,
+            capacity: rows,
+            rows: 0,
         }
+    }
+
+    fn is_all_null(&self) -> bool {
+        matches!(self, Self::Empty { .. })
     }
 
     fn finish(&mut self) -> ArrayRef {
         match self {
+            Self::Empty { dtype, rows, .. } => {
+                let n = std::mem::take(rows);
+                let dt = match dtype {
+                    IdsDType::Str => DataType::Utf8,
+                    IdsDType::Int => DataType::Int64,
+                    IdsDType::Float => DataType::Float64,
+                };
+                if n == 0 {
+                    new_empty_array(&dt)
+                } else {
+                    NullTemplates::new(n).array(&dt)
+                }
+            }
             Self::Str(v) => Arc::new(v.finish()),
             Self::Int(v) => Arc::new(v.finish()),
             Self::Float(v) => Arc::new(v.finish()),
@@ -408,6 +452,39 @@ impl ArrowColumn {
 impl ColumnWriter for ArrowColumn {
     fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>) {
         match self {
+            Self::Empty {
+                dtype,
+                capacity,
+                rows,
+            } => {
+                let cap = *capacity;
+                match *dtype {
+                    IdsDType::Str => {
+                        let mut b = StringBuilder::with_capacity(cap, 0);
+                        b.append_nulls(row);
+                        b.append_value(value.as_ref());
+                        *self = Self::Str(b);
+                    }
+                    IdsDType::Int => match value.parse::<i64>() {
+                        Ok(n) => {
+                            let mut b = Int64Builder::with_capacity(cap);
+                            b.append_nulls(row);
+                            b.append_value(n);
+                            *self = Self::Int(b);
+                        }
+                        Err(_) => *rows = row + 1,
+                    },
+                    IdsDType::Float => match value.parse::<f64>() {
+                        Ok(n) => {
+                            let mut b = Float64Builder::with_capacity(cap);
+                            b.append_nulls(row);
+                            b.append_value(n);
+                            *self = Self::Float(b);
+                        }
+                        Err(_) => *rows = row + 1,
+                    },
+                }
+            }
             Self::Str(v) => {
                 v.append_nulls(row - v.len());
                 v.append_value(value.as_ref());
@@ -425,6 +502,7 @@ impl ColumnWriter for ArrowColumn {
 
     fn finish_rows(&mut self, rows: usize) {
         match self {
+            Self::Empty { rows: cur, .. } => *cur = rows,
             Self::Str(v) => v.append_nulls(rows - v.len()),
             Self::Int(v) => v.append_nulls(rows - v.len()),
             Self::Float(v) => v.append_nulls(rows - v.len()),
@@ -442,6 +520,7 @@ mod results {
     impl ArrowColumn {
         fn len(&self) -> usize {
             match self {
+                Self::Empty { rows, .. } => *rows,
                 Self::Str(v) => v.len(),
                 Self::Int(v) => v.len(),
                 Self::Float(v) => v.len(),
@@ -532,11 +611,29 @@ mod results {
         /// The decoded model year, then one array per projected column; the
         /// builder is empty again after.
         pub(crate) fn finish(&mut self) -> Vec<ArrayRef> {
-            let mut arrays: Vec<ArrayRef> = vec![Arc::new(self.year.finish())];
-            arrays.extend(self.columns.iter_mut().map(|column| {
-                column.finish_rows(self.rows);
-                column.finish()
-            }));
+            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.columns.len() + 1);
+            arrays.push(Arc::new(self.year.finish()));
+            let rows = self.rows;
+            let mut null_templates: Option<NullTemplates> = None;
+            for column in &mut self.columns {
+                column.finish_rows(rows);
+                if let ArrowColumn::Empty { dtype, rows: r, .. } = column {
+                    let n = std::mem::take(r);
+                    let dt = match dtype {
+                        IdsDType::Str => DataType::Utf8,
+                        IdsDType::Int => DataType::Int64,
+                        IdsDType::Float => DataType::Float64,
+                    };
+                    if n == 0 {
+                        arrays.push(new_empty_array(&dt));
+                    } else {
+                        let templates = null_templates.get_or_insert_with(|| NullTemplates::new(n));
+                        arrays.push(templates.array(&dt));
+                    }
+                } else {
+                    arrays.push(column.finish());
+                }
+            }
             self.rows = 0;
             arrays
         }
@@ -590,10 +687,19 @@ impl<'v> BatchKeys<'v> {
     }
 
     fn key(&mut self, row: usize) -> Option<crate::result_cache::Key> {
-        self.vin = crate::sanitize_into(self.vins[row], std::mem::take(&mut self.vin));
-        let key = self
-            .keys
-            .key(self.db, &self.vin, crate::year_at(self.years, row))?;
+        let raw = self.vins[row];
+        let year = crate::year_at(self.years, row);
+        // Fast path: 17-byte printable non-lowercase ASCII needs no sanitization copy.
+        if raw.len() == 17
+            && raw
+                .bytes()
+                .all(|b| b > 0x20 && b < 0x7F && !b.is_ascii_lowercase())
+        {
+            let key = self.keys.key(self.db, raw, year)?;
+            return (!self.db.vinexception_checkdigit(raw)).then_some(key);
+        }
+        self.vin = crate::sanitize_into(raw, std::mem::take(&mut self.vin));
+        let key = self.keys.key(self.db, &self.vin, year)?;
         (!self.db.vinexception_checkdigit(&self.vin)).then_some(key)
     }
 }
@@ -761,35 +867,58 @@ impl Runs {
         }
     }
 
-    /// Every column's rows, in output order. The buffers are allocated here
-    /// and filled on the decoder pool: allocating them on its threads and
-    /// freeing them on the caller's left each pool thread's allocator holding
-    /// its own share of old batches (+25% peak RSS at 8 workers).
+    /// Every column's rows, in output order. All-null columns share one set of
+    /// zero buffers (skipping allocation and run iteration for ~two thirds of a
+    /// wide schema). Active columns allocate buffers here and fill them on the
+    /// decoder pool: allocating them on pool threads and freeing them on the
+    /// caller's left each pool thread's allocator holding its own share of old
+    /// batches (+25% peak RSS at 8 workers).
     fn gather(&self, columns: &[ArrayRef]) -> Vec<ArrayRef> {
         use rayon::prelude::*;
-        let space: Vec<Space> = columns.iter().map(|column| self.space(column)).collect();
-        crate::install_batch_work(|| {
-            columns
-                .par_iter()
-                .zip(space)
-                .map(|(column, space)| self.fill(column, space))
-                .collect()
-        })
+        let decoded_rows = columns.first().map_or(0, |c| c.len());
+        let mut counts = vec![0u32; decoded_rows];
+        for &(s, n) in &self.runs {
+            counts[s as usize] += n;
+        }
+        let mut null_templates: Option<NullTemplates> = None;
+        let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
+        let mut active: Vec<(usize, Space)> = Vec::with_capacity(columns.len());
+        for (ci, column) in columns.iter().enumerate() {
+            if column.null_count() == column.len() {
+                let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
+                out[ci] = Some(templates.array(column.data_type()));
+            } else {
+                active.push((ci, self.space(column, &counts)));
+            }
+        }
+        if !active.is_empty() {
+            // Schedule widest string columns first so heavy columns never sit
+            // at the tail of the parallel barrier.
+            active.sort_unstable_by_key(|(_, space)| std::cmp::Reverse(space.work_bytes()));
+            let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
+                active
+                    .into_par_iter()
+                    .map(|(ci, space)| (ci, self.fill(&columns[ci], space)))
+                    .collect()
+            });
+            for (ci, array) in filled {
+                out[ci] = Some(array);
+            }
+        }
+        out.into_iter()
+            .map(|col| col.expect("every column is gathered"))
+            .collect()
     }
 
-    fn space(&self, column: &ArrayRef) -> Space {
-        let nulls = column
-            .nulls()
-            .map(|_| arrow_buffer::BooleanBufferBuilder::new(self.rows));
+    fn space(&self, column: &ArrayRef, counts: &[u32]) -> Space {
+        let nulls = (column.null_count() > 0).then(|| vec![0u8; self.rows.div_ceil(8)]);
         let values = match column.data_type() {
             DataType::Utf8 => {
                 let offsets = column.as_string::<i32>().value_offsets();
-                let bytes: usize = self
-                    .runs
-                    .iter()
-                    .map(|&(s, n)| {
-                        (offsets[s as usize + 1] - offsets[s as usize]) as usize * n as usize
-                    })
+                let bytes: usize = offsets
+                    .windows(2)
+                    .zip(counts)
+                    .map(|(w, &c)| (w[1] - w[0]) as usize * c as usize)
                     .sum();
                 // As a `StringBuilder` would, refuse what `i32` offsets cannot hold.
                 assert!(
@@ -807,14 +936,23 @@ impl Runs {
 
     fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
-        let nulls = space.nulls.map(|mut nulls| {
+        let nulls = space.nulls.map(|mut bits| {
             let source = column
                 .nulls()
                 .expect("space for nulls only when there are some");
+            let mut bit = 0usize;
             for &(s, n) in &self.runs {
-                nulls.append_n(n as usize, source.is_valid(s as usize));
+                let count = n as usize;
+                if source.is_valid(s as usize) {
+                    set_bits(&mut bits, bit, count);
+                }
+                bit += count;
             }
-            arrow_buffer::NullBuffer::new(nulls.finish())
+            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                arrow_buffer::Buffer::from_vec(bits),
+                0,
+                self.rows,
+            ))
         });
         match space.values {
             Values::Str(values, ends) => {
@@ -834,10 +972,20 @@ impl Runs {
         column: &arrow_array::PrimitiveArray<T>,
         mut values: Vec<T::Native>,
         nulls: Option<arrow_buffer::NullBuffer>,
-    ) -> arrow_array::PrimitiveArray<T> {
+    ) -> arrow_array::PrimitiveArray<T>
+    where
+        T::Native: PartialEq,
+    {
         let source = column.values();
+        if nulls.is_none() && !source.is_empty() {
+            let first = source[0];
+            if source[1..].iter().all(|&v| v == first) {
+                values.resize(self.rows, first);
+                return arrow_array::PrimitiveArray::new(values.into(), None);
+            }
+        }
         for &(s, n) in &self.runs {
-            values.extend(std::iter::repeat_n(source[s as usize], n as usize));
+            values.resize(values.len() + n as usize, source[s as usize]);
         }
         arrow_array::PrimitiveArray::new(values.into(), nulls)
     }
@@ -852,28 +1000,87 @@ impl Runs {
         let offsets = column.value_offsets();
         let source = column.values().as_slice();
         ends.push(0);
-        for &(s, n) in &self.runs {
-            let value = &source[offsets[s as usize] as usize..offsets[s as usize + 1] as usize];
-            let start = values.len();
-            if !value.is_empty() {
-                // Copy the value once, then the copies made so far.
-                values.extend_from_slice(value);
-                let full = value.len() * n as usize;
-                while values.len() - start < full {
-                    let copied = values.len() - start;
-                    values.extend_from_within(start..start + copied.min(full - copied));
-                }
-            }
-            let mut end = start as i32;
-            for _ in 0..n {
-                end += value.len() as i32;
-                ends.push(end);
+        // Fast path: a non-null constant string column (common for defaults like
+        // "Not Applicable") fills values and offsets in one pass instead of per run.
+        if nulls.is_none() && !column.is_empty() {
+            let first = &source[offsets[0] as usize..offsets[1] as usize];
+            let constant = column.len() == 1
+                || (offsets[1] - offsets[0] == offsets[2] - offsets[1]
+                    && (1..column.len())
+                        .all(|i| &source[offsets[i] as usize..offsets[i + 1] as usize] == first));
+            if constant {
+                fill_repeated_bytes(&mut values, first, self.rows);
+                fill_linear_offsets(&mut ends, 0, first.len() as i32, self.rows);
+                // SAFETY: every row holds a copy of `first`, valid UTF-8, and
+                // `ends` marks each copy's exact end.
+                return unsafe {
+                    arrow_array::StringArray::new_unchecked(
+                        arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
+                        values.into(),
+                        None,
+                    )
+                };
             }
         }
-        // SAFETY: each run copies whole values of a valid string column, and
-        // `ends` marks where each copy ends, so offsets rise monotonically
-        // over `values` and every slice between two of them is UTF-8.
+        let total_bytes = values.capacity();
+        debug_assert!(ends.capacity() > self.rows);
+        // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`)
+        // and `ends` (`self.rows + 1`). Writing directly through raw pointers
+        // avoids per-run capacity checks, `reserve`, and length updates.
         unsafe {
+            let v_base = values.as_mut_ptr();
+            let mut v_pos = 0usize;
+            let e_base = ends.as_mut_ptr();
+            *e_base = 0;
+            let mut e_pos = 1usize;
+            for &(s, n) in &self.runs {
+                let s = s as usize;
+                let lo = offsets[s] as usize;
+                let hi = offsets[s + 1] as usize;
+                let vlen = hi - lo;
+                let count = n as usize;
+                if vlen == 0 {
+                    let end = v_pos as i32;
+                    for i in 0..count {
+                        *e_base.add(e_pos + i) = end;
+                    }
+                    e_pos += count;
+                    continue;
+                }
+                let src = source.as_ptr().add(lo);
+                if count == 1 {
+                    std::ptr::copy_nonoverlapping(src, v_base.add(v_pos), vlen);
+                    v_pos += vlen;
+                    *e_base.add(e_pos) = v_pos as i32;
+                    e_pos += 1;
+                } else {
+                    let dst = v_base.add(v_pos);
+                    let full = vlen * count;
+                    if vlen == 1 {
+                        std::ptr::write_bytes(dst, *src, count);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, dst, vlen);
+                        let mut copied = vlen;
+                        while copied < full {
+                            let chunk = copied.min(full - copied);
+                            std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                            copied += chunk;
+                        }
+                    }
+                    let mut end = v_pos as i32;
+                    let step = vlen as i32;
+                    for i in 0..count {
+                        end += step;
+                        *e_base.add(e_pos + i) = end;
+                    }
+                    v_pos += full;
+                    e_pos += count;
+                }
+            }
+            debug_assert!(v_pos <= total_bytes);
+            debug_assert_eq!(e_pos, self.rows + 1);
+            values.set_len(v_pos);
+            ends.set_len(e_pos);
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
                 values.into(),
@@ -883,10 +1090,163 @@ impl Runs {
     }
 }
 
+/// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
+#[inline]
+fn set_bits(buf: &mut [u8], mut bit: usize, mut count: usize) {
+    if count == 0 {
+        return;
+    }
+    let head = bit & 7;
+    if head != 0 {
+        let take = (8 - head).min(count);
+        let mask = (((1u16 << take) - 1) as u8) << head;
+        buf[bit >> 3] |= mask;
+        bit += take;
+        count -= take;
+    }
+    let full_bytes = count >> 3;
+    if full_bytes != 0 {
+        let byte = bit >> 3;
+        buf[byte..byte + full_bytes].fill(0xFF);
+        bit += full_bytes << 3;
+        count &= 7;
+    }
+    if count != 0 {
+        let mask = ((1u16 << count) - 1) as u8;
+        buf[bit >> 3] |= mask;
+    }
+}
+
+/// Append `count` copies of `value` to `values` via doubling copies into the
+/// pre-reserved spare capacity.
+#[inline]
+fn fill_repeated_bytes(values: &mut Vec<u8>, value: &[u8], count: usize) {
+    let vlen = value.len();
+    let full = vlen * count;
+    if full == 0 {
+        return;
+    }
+    values.reserve(full);
+    let old_len = values.len();
+    // SAFETY: `reserve(full)` guarantees `old_len + full <= values.capacity()`,
+    // and each doubling copy uses non-overlapping ranges `[base, base+chunk)`
+    // and `[base+copied, base+copied+chunk)` since `chunk <= copied`.
+    unsafe {
+        let base = values.as_mut_ptr().add(old_len);
+        if vlen == 1 {
+            std::ptr::write_bytes(base, value[0], count);
+        } else {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), base, vlen);
+            let mut copied = vlen;
+            while copied < full {
+                let chunk = copied.min(full - copied);
+                std::ptr::copy_nonoverlapping(base, base.add(copied), chunk);
+                copied += chunk;
+            }
+        }
+        values.set_len(old_len + full);
+    }
+}
+
+/// Append `start + step`, `start + 2*step`, ..., `start + count*step` to `ends`.
+/// Caller must have reserved at least `count` elements in `ends`.
+#[inline]
+fn fill_linear_offsets(ends: &mut Vec<i32>, start: i32, step: i32, count: usize) {
+    let old_len = ends.len();
+    debug_assert!(ends.capacity() - old_len >= count);
+    let spare = &mut ends.spare_capacity_mut()[..count];
+    let mut end = start;
+    for slot in spare {
+        end += step;
+        slot.write(end);
+    }
+    // SAFETY: all `count` slots in `spare` were just initialized.
+    unsafe { ends.set_len(old_len + count) };
+}
+
+/// Shared zero buffers for all-null columns of one gathered batch.
+struct NullTemplates {
+    rows: usize,
+    nulls: arrow_buffer::NullBuffer,
+    str_offsets: Option<arrow_buffer::OffsetBuffer<i32>>,
+    empty_bytes: arrow_buffer::Buffer,
+    zero_words: Option<arrow_buffer::Buffer>,
+}
+
+impl NullTemplates {
+    fn new(rows: usize) -> Self {
+        let bits = arrow_buffer::Buffer::from_vec(vec![0u8; rows.div_ceil(8)]);
+        let nulls = arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(bits, 0, rows));
+        Self {
+            rows,
+            nulls,
+            str_offsets: None,
+            empty_bytes: arrow_buffer::Buffer::from_vec(Vec::<u8>::new()),
+            zero_words: None,
+        }
+    }
+
+    fn array(&mut self, dtype: &DataType) -> ArrayRef {
+        match dtype {
+            DataType::Utf8 => {
+                let offsets = self
+                    .str_offsets
+                    .get_or_insert_with(|| {
+                        let buf = arrow_buffer::ScalarBuffer::from(vec![0i32; self.rows + 1]);
+                        // SAFETY: all-zero offsets are monotonically non-decreasing.
+                        unsafe { arrow_buffer::OffsetBuffer::new_unchecked(buf) }
+                    })
+                    .clone();
+                // SAFETY: all slices are 0..0 (empty UTF-8) and `nulls` has `self.rows` entries.
+                Arc::new(unsafe {
+                    arrow_array::StringArray::new_unchecked(
+                        offsets,
+                        self.empty_bytes.clone(),
+                        Some(self.nulls.clone()),
+                    )
+                })
+            }
+            DataType::Int64 => {
+                let buf = self
+                    .zero_words
+                    .get_or_insert_with(|| arrow_buffer::Buffer::from_vec(vec![0u64; self.rows]))
+                    .clone();
+                let values = arrow_buffer::ScalarBuffer::<i64>::new(buf, 0, self.rows);
+                Arc::new(arrow_array::Int64Array::new(
+                    values,
+                    Some(self.nulls.clone()),
+                ))
+            }
+            DataType::Float64 => {
+                let buf = self
+                    .zero_words
+                    .get_or_insert_with(|| arrow_buffer::Buffer::from_vec(vec![0u64; self.rows]))
+                    .clone();
+                let values = arrow_buffer::ScalarBuffer::<f64>::new(buf, 0, self.rows);
+                Arc::new(arrow_array::Float64Array::new(
+                    values,
+                    Some(self.nulls.clone()),
+                ))
+            }
+            other => unreachable!("decoded columns are text or numbers, not {other}"),
+        }
+    }
+}
+
 /// A gathered column's buffers, allocated to size.
 struct Space {
     values: Values,
-    nulls: Option<arrow_buffer::BooleanBufferBuilder>,
+    nulls: Option<Vec<u8>>,
+}
+
+impl Space {
+    fn work_bytes(&self) -> usize {
+        match &self.values {
+            Values::Str(bytes, ends) => bytes.capacity() + ends.capacity() * 4,
+            Values::Int(v) => v.capacity() * 8,
+            Values::Float(v) => v.capacity() * 8,
+        }
+    }
 }
 
 enum Values {
@@ -903,33 +1263,82 @@ fn decode_rows(
     metas: &[IdMeta],
     now_micros: i64,
 ) -> Result<(Decoded, Vec<bool>), ArrowError> {
+    use rayon::prelude::*;
     let mut chunks = decode_chunks_at(vins, years, metas, ArrowColumn::new, now_micros);
-    let clean = chunks
-        .iter_mut()
-        .flat_map(|c| std::mem::take(&mut c.clean))
-        .collect();
-    let model_year = chunks
-        .iter_mut()
-        .flat_map(|c| std::mem::take(&mut c.model_year))
-        .collect();
-    let columns = metas
-        .iter()
-        .enumerate()
-        .map(|(ci, meta)| {
-            let parts: Vec<_> = chunks.iter_mut().map(|c| c.columns[ci].finish()).collect();
-            match parts.len() {
-                0 => Ok(new_empty_array(&match meta.dtype {
+    let total_rows = vins.len();
+    let mut clean = Vec::with_capacity(total_rows);
+    let mut model_year = Vec::with_capacity(total_rows);
+    for c in &mut chunks {
+        clean.extend(std::mem::take(&mut c.clean));
+        model_year.extend(std::mem::take(&mut c.model_year));
+    }
+    if chunks.is_empty() {
+        let columns = metas
+            .iter()
+            .map(|meta| {
+                new_empty_array(&match meta.dtype {
                     IdsDType::Str => DataType::Utf8,
                     IdsDType::Int => DataType::Int64,
                     IdsDType::Float => DataType::Float64,
-                })),
-                1 => Ok(parts.into_iter().next().unwrap()),
-                _ => concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).map_err(|e| {
-                    ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
-                }),
+                })
+            })
+            .collect();
+        return Ok(((model_year, columns), clean));
+    }
+    let mut null_templates: Option<NullTemplates> = None;
+    let mut out: Vec<Option<ArrayRef>> = vec![None; metas.len()];
+    let mut active_cols: Vec<(usize, &IdMeta)> = Vec::new();
+    for (ci, meta) in metas.iter().enumerate() {
+        if chunks.iter().all(|c| c.columns[ci].is_all_null()) {
+            let dt = match meta.dtype {
+                IdsDType::Str => DataType::Utf8,
+                IdsDType::Int => DataType::Int64,
+                IdsDType::Float => DataType::Float64,
+            };
+            let templates = null_templates.get_or_insert_with(|| NullTemplates::new(total_rows));
+            out[ci] = Some(templates.array(&dt));
+        } else {
+            active_cols.push((ci, meta));
+        }
+    }
+    if !active_cols.is_empty() {
+        let mut by_col: Vec<(usize, &IdMeta, Vec<ArrowColumn>)> = active_cols
+            .into_iter()
+            .map(|(ci, meta)| (ci, meta, Vec::with_capacity(chunks.len())))
+            .collect();
+        for c in &mut chunks {
+            for (ci, _, list) in &mut by_col {
+                let placeholder = ArrowColumn::new(metas[*ci].dtype, 0);
+                list.push(std::mem::replace(&mut c.columns[*ci], placeholder));
             }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        }
+        let built: Vec<Result<(usize, ArrayRef), ArrowError>> = crate::install_batch_work(|| {
+            by_col
+                .into_par_iter()
+                .map(|(ci, meta, mut col_chunks)| {
+                    let parts: Vec<ArrayRef> =
+                        col_chunks.iter_mut().map(ArrowColumn::finish).collect();
+                    let arr = if parts.len() == 1 {
+                        parts.into_iter().next().unwrap()
+                    } else {
+                        let refs: Vec<&dyn Array> = parts.iter().map(Arc::as_ref).collect();
+                        concat(&refs).map_err(|e| {
+                            ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
+                        })?
+                    };
+                    Ok((ci, arr))
+                })
+                .collect()
+        });
+        for item in built {
+            let (ci, arr) = item?;
+            out[ci] = Some(arr);
+        }
+    }
+    let columns = out
+        .into_iter()
+        .map(|col| col.expect("every column is assembled"))
+        .collect();
     Ok(((model_year, columns), clean))
 }
 
@@ -1731,6 +2140,55 @@ mod tests {
                 for (got, want) in got.columns()[3..].iter().zip(&columns) {
                     assert_eq!(got, want, "rows {start}..+{rows}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn set_bits_matches_boolean_buffer_builder() {
+        let runs: &[(bool, usize)] = &[
+            (false, 0),
+            (true, 1),
+            (false, 2),
+            (true, 3),
+            (false, 5),
+            (true, 17),
+            (false, 8),
+            (true, 64),
+            (false, 1),
+            (true, 2),
+            (false, 9),
+            (true, 31),
+            (false, 4),
+            (true, 9),
+        ];
+        let total: usize = runs.iter().map(|&(_, n)| n).sum();
+        let mut builder = arrow_buffer::BooleanBufferBuilder::new(total);
+        let mut bits = vec![0u8; total.div_ceil(8)];
+        let mut pos = 0;
+        for &(valid, n) in runs {
+            builder.append_n(n, valid);
+            if valid {
+                set_bits(&mut bits, pos, n);
+            }
+            pos += n;
+        }
+        let want = builder.finish();
+        let got = arrow_buffer::BooleanBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, total);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fill_repeated_bytes_matches_repeat() {
+        for value in [b"".as_slice(), b"4", b"AB", b"Not Applicable"] {
+            for count in [0, 1, 2, 3, 7, 16, 33] {
+                let mut buf = b"prefix".to_vec();
+                fill_repeated_bytes(&mut buf, value, count);
+                let mut want = b"prefix".to_vec();
+                for _ in 0..count {
+                    want.extend_from_slice(value);
+                }
+                assert_eq!(buf, want, "value={value:?} count={count}");
             }
         }
     }
