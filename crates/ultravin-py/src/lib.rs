@@ -1387,6 +1387,70 @@ fn elements(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     Ok(out)
 }
 
+/// One `{id, name}` dict per row of a vPIC lookup table, by id, with the name
+/// as the table spells it.
+#[pyfunction]
+fn lookup<'py>(py: Python<'py>, table: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let rows = db
+        .lookup_table(table)
+        .ok_or_else(|| PyValueError::new_err(format!("{table:?} is not a vPIC lookup table")))?;
+    rows.iter()
+        .map(|row| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "id"), row.id.to_native())?;
+            d.set_item(intern!(py, "name"), db.s(row.name.to_native()))?;
+            Ok(d)
+        })
+        .collect()
+}
+
+/// One `{id, name, make_ids, vehicle_type_ids}` dict per row of vPIC's
+/// `model` table, by id.
+#[pyfunction]
+fn models(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let records = py.detach(|| db.models());
+    records
+        .into_iter()
+        .map(|m| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "id"), m.id)?;
+            d.set_item(intern!(py, "name"), m.name)?;
+            d.set_item(intern!(py, "make_ids"), m.make_ids)?;
+            d.set_item(intern!(py, "vehicle_type_ids"), m.vehicle_type_ids)?;
+            Ok(d)
+        })
+        .collect()
+}
+
+/// One dict per WMI row, sorted by WMI, published or not; `ValueError` names
+/// the first row vPIC holds wrong.
+#[pyfunction]
+fn wmis(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let records = py
+        .detach(|| db.wmi_records())
+        .map_err(PyValueError::new_err)?;
+    records
+        .into_iter()
+        .map(|w| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "wmi"), w.wmi)?;
+            d.set_item(intern!(py, "manufacturer_id"), w.manufacturer_id)?;
+            d.set_item(intern!(py, "manufacturer"), w.manufacturer)?;
+            d.set_item(intern!(py, "vehicle_type_id"), w.vehicle_type_id)?;
+            d.set_item(intern!(py, "vehicle_type"), w.vehicle_type)?;
+            d.set_item(
+                intern!(py, "truck_type"),
+                w.truck_type.map(ultravin::db::TruckType::as_str),
+            )?;
+            d.set_item(intern!(py, "filed_years"), w.filed_years)?;
+            Ok(d)
+        })
+        .collect()
+}
+
 /// Construct a Python `str` from a pre-classified [`ultravin::JsonEncoding`],
 /// using CPython's fast ASCII / Latin-1 decoders whenever the batch allows it.
 fn json_encoding_to_py_str<'py>(
@@ -2598,6 +2662,9 @@ fn _ultravin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(predict_batch_size, m)?)?;
     m.add_function(wrap_pyfunction!(multi_valued, m)?)?;
     m.add_function(wrap_pyfunction!(elements, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup, m)?)?;
+    m.add_function(wrap_pyfunction!(models, m)?)?;
+    m.add_function(wrap_pyfunction!(wmis, m)?)?;
     m.add_function(wrap_pyfunction!(generate, m)?)?;
     m.add_function(wrap_pyfunction!(sweep, m)?)?;
     m.add_function(wrap_pyfunction!(cover_vins, m)?)?;

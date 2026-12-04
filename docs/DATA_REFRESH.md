@@ -63,7 +63,11 @@ oracle onto the new dump, re-freezes `tests/parity_corpus.json`, and gates:
   that breaks one of those assumptions lights up exactly that entry instead of
   passing silently.
 
-- **pytest / cargo** — the offline suites.
+- **pytest / cargo** — the offline suites. `tests/test_tables.py` reads the
+  new month's tables whole through `ultravin.lookup`, `models` and `wmis`, so a
+  WMI row vPIC holds wrong (a duplicate, a missing manufacturer or vehicle type,
+  an unknown truck type, a VIN schema whose years run backwards) fails here,
+  naming the WMI.
 
 The behavioural cover baked into the artifact is recomputed from the *new* dump
 by `vpic-import`, so it is never carried over. What does not update itself is the

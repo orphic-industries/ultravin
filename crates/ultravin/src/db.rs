@@ -18,10 +18,10 @@ use crate::matcher::PatternIndex;
 use crate::tables::{check_header, validate_body};
 use crate::tables::{
     ArchivedConversion, ArchivedDefaultValue, ArchivedElement, ArchivedEngineModel,
-    ArchivedEngineModelPattern, ArchivedMakeModel, ArchivedPattern, ArchivedVSpecPattern,
-    ArchivedVSpecSchema, ArchivedVSpecSchemaModel, ArchivedVSpecSchemaPattern,
-    ArchivedVSpecSchemaYear, ArchivedVinSchema, ArchivedVpicData, ArchivedWmi, ArchivedWmiMake,
-    ArchivedWmiVinSchema, HEADER_LEN,
+    ArchivedEngineModelPattern, ArchivedLookupRow, ArchivedMakeModel, ArchivedPattern,
+    ArchivedVSpecPattern, ArchivedVSpecSchema, ArchivedVSpecSchemaModel,
+    ArchivedVSpecSchemaPattern, ArchivedVSpecSchemaYear, ArchivedVinSchema, ArchivedVpicData,
+    ArchivedWmi, ArchivedWmiMake, ArchivedWmiVinSchema, HEADER_LEN,
 };
 
 /// 16-byte-aligned wrapper so `include_bytes!` (align 1) can be `rkyv::access`ed
@@ -168,6 +168,88 @@ pub struct Db {
     pattern_lookups: std::sync::atomic::AtomicU32,
     /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
     pattern_ranges: OnceLock<Option<RowIndex>>,
+    /// Model id -> vehicle type ids, from one pattern-table scan on the first
+    /// [`Db::models`] call.
+    model_vehicle_types: OnceLock<IntMap<i32, Box<[i32]>>>,
+}
+
+/// One row of [`Db::models`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRecord<'a> {
+    pub id: i32,
+    /// The name as the `model` table spells it.
+    pub name: &'a str,
+    /// Every make `make_model` links the model to, by id.
+    pub make_ids: Vec<i32>,
+    /// The vehicle types the decode patterns give the model, sorted; empty
+    /// when no pattern names it.
+    pub vehicle_type_ids: &'a [i32],
+}
+
+/// What `wmi.trucktypeid` says about a WMI's trucks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruckType {
+    /// Truck type 1.
+    Light,
+    /// Truck type 2.
+    Heavy,
+}
+
+impl TruckType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TruckType::Light => "light",
+            TruckType::Heavy => "heavy",
+        }
+    }
+}
+
+/// One row of [`Db::wmi_records`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmiRecord<'a> {
+    pub wmi: &'a str,
+    pub manufacturer_id: i32,
+    /// The name as the `manufacturer` table spells it.
+    pub manufacturer: &'a str,
+    pub vehicle_type_id: i32,
+    /// The name as the `vehicletype` table spells it.
+    pub vehicle_type: &'a str,
+    pub truck_type: Option<TruckType>,
+    /// The model years of the WMI's VIN schemas, merged by
+    /// [`merge_year_spans`]; `None` ends an open span.
+    pub filed_years: Vec<YearSpan>,
+}
+
+/// `(first, last)` model years; a `None` last is open-ended.
+pub type YearSpan = (i32, Option<i32>);
+
+/// Merge model-year spans.
+///
+/// Spans are taken in order of `first`. A span joins the one before it when
+/// that one is open or ends no earlier than the year before `first`; the
+/// joined span is open when either part is. A span whose `last` comes before
+/// its `first` is refused, returned as the error.
+pub fn merge_year_spans(
+    spans: impl IntoIterator<Item = YearSpan>,
+) -> Result<Vec<YearSpan>, (i32, i32)> {
+    let mut spans: Vec<_> = spans.into_iter().collect();
+    spans.sort_by_key(|&(first, _)| first);
+    let mut merged: Vec<YearSpan> = Vec::with_capacity(spans.len());
+    for (first, last) in spans {
+        if let Some(last) = last.filter(|&last| last < first) {
+            return Err((first, last));
+        }
+        match merged.last_mut() {
+            Some((_, prev_end)) if prev_end.is_none_or(|end| first <= end.saturating_add(1)) => {
+                *prev_end = match (*prev_end, last) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            _ => merged.push((first, last)),
+        }
+    }
+    Ok(merged)
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -265,6 +347,7 @@ impl Db {
             orphan_schema_key_depths: OnceLock::new(),
             pattern_lookups: std::sync::atomic::AtomicU32::new(0),
             pattern_ranges: OnceLock::new(),
+            model_vehicle_types: OnceLock::new(),
         }
     }
 
@@ -803,6 +886,153 @@ impl Db {
 
     pub fn wmi_makes_for(&self, wmiid: i32) -> &[ArchivedWmiMake] {
         slice_eq(self.a().wmi_make.as_slice(), wmiid, |r| r.wmiid.to_native())
+    }
+
+    /// Every row of one vPIC lookup table, by id, with the name as the table
+    /// spells it; `None` when `table` is not in [`crate::tables::LOOKUP_TABLES`].
+    /// The importer leaves out rows with no name.
+    pub fn lookup_table(&self, table: &str) -> Option<&[ArchivedLookupRow]> {
+        let tag = crate::tables::tag_of_table(table)?;
+        let rows = self.a().lookups.as_slice();
+        let start = rows.partition_point(|r| r.tag.to_native() < tag);
+        let len = rows[start..].partition_point(|r| r.tag.to_native() == tag);
+        Some(&rows[start..start + len])
+    }
+
+    /// Every row of the `model` table, with the makes `make_model` links it to
+    /// and the vehicle types of the WMIs whose VIN schemas decode it.
+    ///
+    /// vPIC's `make_model` is many to many, so a model can carry several makes.
+    /// The first call scans the pattern table once (see
+    /// [`Db::model_vehicle_types`]); later calls reuse that scan.
+    pub fn models(&self) -> Vec<ModelRecord<'_>> {
+        let types = self.model_vehicle_types();
+        self.lookup_table("model")
+            .unwrap_or_default()
+            .iter()
+            .map(|row| {
+                let id = row.id.to_native();
+                ModelRecord {
+                    id,
+                    name: self.s(row.name.to_native()),
+                    make_ids: self
+                        .makes_for_model(id)
+                        .iter()
+                        .map(|m| m.makeid.to_native())
+                        .collect(),
+                    vehicle_type_ids: types.get(&id).map_or(&[], |t| t),
+                }
+            })
+            .collect()
+    }
+
+    /// Model id -> the sorted vehicle type ids of the WMIs whose VIN schemas
+    /// hold a Model (element 28) pattern naming it: `pattern` to
+    /// `wmi_vinschema` to `wmi.vehicletypeid`. Built on first use from one pass
+    /// over the pattern table.
+    fn model_vehicle_types(&self) -> &IntMap<i32, Box<[i32]>> {
+        self.model_vehicle_types.get_or_init(|| {
+            let a = self.a();
+            let wmi_types: IntMap<i32, i32> = a
+                .wmi
+                .iter()
+                .map(|w| (w.id.to_native(), w.vehicletypeid.to_native()))
+                .filter(|&(_, vt)| vt != crate::tables::NULL_I32)
+                .collect();
+            let mut schema_types: IntMap<i32, Vec<i32>> = IntMap::default();
+            for link in a.wmi_vinschema.iter() {
+                if let Some(&vt) = wmi_types.get(&link.wmiid.to_native()) {
+                    schema_types
+                        .entry(link.vinschemaid.to_native())
+                        .or_default()
+                        .push(vt);
+                }
+            }
+            let mut types: IntMap<i32, Vec<i32>> = IntMap::default();
+            for p in a.pattern.iter() {
+                if p.elementid.to_native() != 28 {
+                    continue;
+                }
+                let Some(vts) = schema_types.get(&p.vinschemaid.to_native()) else {
+                    continue;
+                };
+                if let Ok(model) = self.s(p.attributeid.to_native()).trim().parse::<i32>() {
+                    types.entry(model).or_default().extend_from_slice(vts);
+                }
+            }
+            types
+                .into_iter()
+                .map(|(model, mut vts)| {
+                    vts.sort_unstable();
+                    vts.dedup();
+                    (model, vts.into_boxed_slice())
+                })
+                .collect()
+        })
+    }
+
+    /// Every WMI row, sorted by WMI, with its maker, vehicle type, truck type
+    /// and filed model years.
+    ///
+    /// Holds rows whose public availability date has not arrived, which
+    /// decoding skips. Refuses the table, naming the first bad row, when a WMI
+    /// appears twice, has no manufacturer or vehicle type, names one with no
+    /// name, has a truck type other than 1 or 2, or has a VIN schema whose
+    /// years run backwards.
+    pub fn wmi_records(&self) -> Result<Vec<WmiRecord<'_>>, String> {
+        let a = self.a();
+        let name_of = |wmi: &str, table: &str, id: i32| -> Result<&str, String> {
+            if id == crate::tables::NULL_I32 {
+                return Err(format!("WMI {wmi} has no {table}"));
+            }
+            let tag = crate::tables::tag_of_table(table)
+                .expect("manufacturer and vehicletype are lookup tables");
+            match self.lookup(tag, id) {
+                Some(name) if !name.trim().is_empty() => Ok(name),
+                _ => Err(format!("WMI {wmi} names {table} {id}, which has no name")),
+            }
+        };
+        let mut out: Vec<WmiRecord<'_>> = Vec::with_capacity(a.wmi.len());
+        for row in a.wmi.iter() {
+            let wmi = self.s(row.wmi.to_native());
+            if out.last().is_some_and(|prev| prev.wmi == wmi) {
+                return Err(format!("WMI {wmi} appears twice"));
+            }
+            let manufacturer_id = row.manufacturerid.to_native();
+            let vehicle_type_id = row.vehicletypeid.to_native();
+            let truck_type = match row.trucktypeid.to_native() {
+                crate::tables::NULL_I32 => None,
+                1 => Some(TruckType::Light),
+                2 => Some(TruckType::Heavy),
+                other => {
+                    return Err(format!(
+                        "WMI {wmi} has truck type {other}, which has no reading"
+                    ))
+                }
+            };
+            let spans = self
+                .wmi_vinschema_for(row.id.to_native())
+                .iter()
+                .map(|link| {
+                    (
+                        link.yearfrom.to_native(),
+                        crate::opt_i32(link.yearto.to_native()),
+                    )
+                });
+            let filed_years = merge_year_spans(spans).map_err(|(first, last)| {
+                format!("WMI {wmi} has a VIN schema that runs from {first} back to {last}")
+            })?;
+            out.push(WmiRecord {
+                wmi,
+                manufacturer_id,
+                manufacturer: name_of(wmi, "manufacturer", manufacturer_id)?,
+                vehicle_type_id,
+                vehicle_type: name_of(wmi, "vehicletype", vehicle_type_id)?,
+                truck_type,
+                filed_years,
+            });
+        }
+        Ok(out)
     }
 
     /// First engine model whose trimmed name equals `norm`, ignoring ASCII case.
@@ -1964,5 +2194,248 @@ mod tests {
         data.defaultvalue[0].elementid = crate::tables::MAX_ELEMENT_ID;
         let ok_bytes = crate::tables::serialize_artifact(&data, 0);
         assert!(Db::from_bytes(&ok_bytes).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use crate::tables::{
+        serialize_artifact, tag_of_table, LookupRow, MakeModel, Pattern, VpicData, Wmi,
+        WmiVinSchema, NULL_I32, NULL_I64,
+    };
+
+    /// Arena string ids: 0 "ABC", 1 "ABD", 2 "Maker Inc", 3 "Truck", 4 "Car",
+    /// 5 "Ford", 6 "F-150", 7 "100", 8 "".
+    const STRINGS: [&str; 9] = [
+        "ABC",
+        "ABD",
+        "Maker Inc",
+        "Truck",
+        "Car",
+        "Ford",
+        "F-150",
+        "100",
+        "",
+    ];
+
+    fn lookup(table: &str, id: i32, name: u32) -> LookupRow {
+        LookupRow {
+            tag: tag_of_table(table).expect("lookup table"),
+            id,
+            name,
+        }
+    }
+
+    fn wmi(id: i32, wmi: u32, vehicletypeid: i32, trucktypeid: i32) -> Wmi {
+        Wmi {
+            id,
+            wmi,
+            manufacturerid: 1,
+            makeid: NULL_I32,
+            vehicletypeid,
+            trucktypeid,
+            publicavailabilitydate: NULL_I64,
+            createdon_key: 0,
+        }
+    }
+
+    fn link(id: i32, wmiid: i32, vinschemaid: i32, yearfrom: i32, yearto: i32) -> WmiVinSchema {
+        WmiVinSchema {
+            id,
+            wmiid,
+            vinschemaid,
+            yearfrom,
+            yearto,
+        }
+    }
+
+    /// Two WMIs: ABC a heavy truck filed 1981-1995 and 2001 on, never
+    /// published; ABD a car filed 1990-1999.
+    fn fleet() -> VpicData {
+        let mut arena_bytes = Vec::new();
+        let mut arena_offsets = vec![0];
+        for s in STRINGS {
+            arena_bytes.extend_from_slice(s.as_bytes());
+            arena_offsets.push(arena_bytes.len() as u32);
+        }
+        VpicData {
+            arena_bytes,
+            arena_offsets,
+            wmi: vec![wmi(10, 0, 3, 2), wmi(11, 1, 2, NULL_I32)],
+            wmi_vinschema: vec![
+                link(1, 10, 900, 2001, NULL_I32),
+                link(2, 10, 901, 1981, 1992),
+                link(3, 10, 902, 1993, 1995),
+                link(4, 11, 903, 1990, 1999),
+            ],
+            vinschema: vec![],
+            pattern: vec![],
+            element: vec![],
+            make_model: vec![],
+            wmi_make: vec![],
+            enginemodel: vec![],
+            enginemodelpattern: vec![],
+            defaultvalue: vec![],
+            vinexception: vec![],
+            conversion: vec![],
+            lookups: vec![
+                lookup("manufacturer", 1, 2),
+                lookup("vehicletype", 3, 3),
+                lookup("vehicletype", 2, 4),
+                lookup("make", 460, 5),
+                lookup("model", 100, 6),
+            ],
+            cover: vec![],
+            vspecschema: vec![],
+            vspecschemapattern: vec![],
+            vspecpattern: vec![],
+            vspecschemamodel: vec![],
+            vspecschemayear: vec![],
+        }
+    }
+
+    fn load(mut data: VpicData) -> Db {
+        data.lookups.sort_by_key(|r| (r.tag, r.id));
+        Db::from_bytes(&serialize_artifact(&data, 0)).expect("valid artifact")
+    }
+
+    #[test]
+    fn year_spans_merge_touching_and_open_spans() {
+        assert_eq!(
+            merge_year_spans([(2001, None), (1981, Some(1992)), (1993, Some(1995))]),
+            Ok(vec![(1981, Some(1995)), (2001, None)])
+        );
+        // An open part leaves the merged span open, whichever comes first.
+        assert_eq!(
+            merge_year_spans([(1990, None), (1995, Some(2000))]),
+            Ok(vec![(1990, None)])
+        );
+        assert_eq!(
+            merge_year_spans([(1990, Some(1996)), (1995, None)]),
+            Ok(vec![(1990, None)])
+        );
+        assert_eq!(
+            merge_year_spans([(1990, Some(1990)), (1992, Some(1992))]),
+            Ok(vec![(1990, Some(1990)), (1992, Some(1992))])
+        );
+        assert_eq!(merge_year_spans([]), Ok(vec![]));
+        assert_eq!(
+            merge_year_spans([(1990, Some(1995)), (2000, Some(1999))]),
+            Err((2000, 1999))
+        );
+    }
+
+    #[test]
+    fn wmi_records_read_makers_types_and_years() {
+        let db = load(fleet());
+        assert_eq!(
+            db.wmi_records(),
+            Ok(vec![
+                WmiRecord {
+                    wmi: "ABC",
+                    manufacturer_id: 1,
+                    manufacturer: "Maker Inc",
+                    vehicle_type_id: 3,
+                    vehicle_type: "Truck",
+                    truck_type: Some(TruckType::Heavy),
+                    filed_years: vec![(1981, Some(1995)), (2001, None)],
+                },
+                WmiRecord {
+                    wmi: "ABD",
+                    manufacturer_id: 1,
+                    manufacturer: "Maker Inc",
+                    vehicle_type_id: 2,
+                    vehicle_type: "Car",
+                    truck_type: None,
+                    filed_years: vec![(1990, Some(1999))],
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn wmi_records_refuse_bad_rows_naming_them() {
+        let refused = |change: fn(&mut VpicData)| {
+            let mut data = fleet();
+            change(&mut data);
+            load(data).wmi_records().expect_err("a bad row")
+        };
+        assert_eq!(refused(|d| d.wmi[1].wmi = 0), "WMI ABC appears twice");
+        assert_eq!(
+            refused(|d| d.wmi[0].manufacturerid = NULL_I32),
+            "WMI ABC has no manufacturer"
+        );
+        assert_eq!(
+            refused(|d| d.wmi[1].vehicletypeid = NULL_I32),
+            "WMI ABD has no vehicletype"
+        );
+        assert_eq!(
+            refused(|d| d.wmi[1].vehicletypeid = 7),
+            "WMI ABD names vehicletype 7, which has no name"
+        );
+        assert_eq!(
+            refused(|d| d.lookups[0].name = 8),
+            "WMI ABC names manufacturer 1, which has no name"
+        );
+        assert_eq!(
+            refused(|d| d.wmi[0].trucktypeid = 3),
+            "WMI ABC has truck type 3, which has no reading"
+        );
+        assert_eq!(
+            refused(|d| d.wmi_vinschema[3].yearto = 1980),
+            "WMI ABD has a VIN schema that runs from 1990 back to 1980"
+        );
+    }
+
+    #[test]
+    fn lookup_table_lists_one_table_by_id() {
+        let db = load(fleet());
+        let rows: Vec<(i32, &str)> = db
+            .lookup_table("vehicletype")
+            .expect("a lookup table")
+            .iter()
+            .map(|r| (r.id.to_native(), db.s(r.name.to_native())))
+            .collect();
+        assert_eq!(rows, vec![(2, "Car"), (3, "Truck")]);
+        assert!(db.lookup_table("bodystyle").is_some_and(|r| r.is_empty()));
+        assert!(db.lookup_table("wmi").is_none());
+    }
+
+    #[test]
+    fn models_carry_makes_and_pattern_vehicle_types() {
+        let mut data = fleet();
+        data.make_model = vec![MakeModel {
+            makeid: 460,
+            modelid: 100,
+        }];
+        let pattern = |id, vinschemaid, elementid| Pattern {
+            id,
+            vinschemaid,
+            keys: 8,
+            keys_regex: 8,
+            elementid,
+            attributeid: 7,
+            createdon_key: 0,
+            specificity: 0,
+            has_bracket: false,
+        };
+        // Model 100 under the truck WMI's schema 900 and the car WMI's 903;
+        // the element-27 row on schema 901 names a manufacturer, not a model.
+        data.pattern = vec![
+            pattern(1, 900, 28),
+            pattern(2, 901, 27),
+            pattern(3, 903, 28),
+        ];
+        let db = load(data);
+        assert_eq!(
+            db.models(),
+            vec![ModelRecord {
+                id: 100,
+                name: "F-150",
+                make_ids: vec![460],
+                vehicle_type_ids: &[2, 3],
+            }]
+        );
     }
 }

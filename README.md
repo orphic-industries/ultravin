@@ -66,7 +66,7 @@ It runs three workflows:
    month exists.
 
 The release tag and the wheel version both carry the month: tag
-`v3.0.2-vpic2026_11` holds wheels of version `3.0.2+vpic.2026.11`. The release
+`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. The release
 lists each wheel's SHA-256 in its notes and in `SHA256SUMS`.
 `ultravin.provenance()` reports the month inside the wheel.
 
@@ -153,6 +153,30 @@ default's ~41.
 `ultravin.ELEMENTS` maps each variable name to its static metadata
 (`element_id`, `group_name`, `data_type`, …). Pin to `element_id` if you need a
 key that survives NHTSA renaming a variable between data releases.
+
+Three functions list vPIC's tables whole from the embedded data, with vPIC's ids:
+
+```python
+ultravin.lookup("make")[0]
+# {'id': 440, 'name': 'Aston Martin'}
+ultravin.models()[0]
+# {'id': 1684, 'name': 'V8 Vantage', 'make_ids': [440], 'vehicle_type_ids': [2]}
+next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
+# {'wmi': '1FT', 'manufacturer_id': 976, 'manufacturer': 'FORD MOTOR COMPANY', 'vehicle_type_id': 3,
+#  'vehicle_type': 'Truck', 'truck_type': None, 'filed_years': [(1981, None)]}
+```
+
+- `lookup(table)` takes any lookup table a decode reads, such as `make`,
+  `vehicletype`, `bodystyle`, `drivetype`, `fueltype`,
+  `grossvehicleweightrating` or `electrificationlevel`. A name keeps the
+  table's spelling (`Ford`), not the decode's label (`FORD`).
+- `models()` gives each model the makes `make_model` links it to, and the
+  vehicle types of the WMIs whose VIN schemas decode it. Its first call scans
+  the decode patterns once.
+- `wmis()` lists every WMI row, including rows whose publication date hasn't
+  arrived, which decoding skips. `filed_years` merges the model years of the
+  WMI's VIN schemas, and a `None` end is open. It raises `ValueError`, naming
+  the WMI, on a row vPIC holds wrong.
 
 From the command line:
 

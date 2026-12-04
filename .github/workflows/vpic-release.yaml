@@ -59,7 +59,7 @@ env:
   # The upstream release this fork's code is. A month's tag is
   # v<UPSTREAM_VERSION>-vpic<YYYY_MM> and its wheel version
   # <UPSTREAM_VERSION>+vpic.<YYYY>.<MM>. Change it when upstream code is merged.
-  UPSTREAM_VERSION: "3.0.2"
+  UPSTREAM_VERSION: "4.0.0"
 
 permissions: {}
 
