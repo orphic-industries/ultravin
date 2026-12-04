@@ -167,7 +167,7 @@ def wmis() -> list[dict[str, Any]]:
     Decoding skips an unpublished WMI, so a VIN under one decodes with error 7.
     Keys: ``wmi``, ``manufacturer_id``, ``manufacturer``, ``vehicle_type_id``,
     ``vehicle_type``, ``truck_type`` (``"light"`` for vPIC truck type 1,
-    ``"heavy"`` for 2, otherwise ``None``) and ``filed_years``, the model
+    ``"heavy"`` for 2, ``None`` when vPIC gives none) and ``filed_years``, the model
     years of the WMI's VIN schemas merged into ``(first, last)`` tuples, where
     ``last`` is ``None`` for an open span. Raises ``ValueError``, naming the
     WMI, when a WMI appears twice, has no manufacturer or vehicle type, names
