@@ -58,7 +58,7 @@ fast_procs() {
 # database.
 dump_sql() {
   case "$1" in
-    *.zip) unzip -p "$1" ;;
+    *.zip) unzip -p "$1" '*.sql' ;;
     *)     cat "$1" ;;
   esac | sed -e '/^\\restrict /d' -e '/^\\unrestrict /d' -e '/^SET transaction_timeout /d'
 }
