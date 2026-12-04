@@ -66,7 +66,7 @@ It runs three workflows:
    month exists.
 
 The release tag and the wheel version both carry the month: tag
-`v3.0.2-vpic2026_11` holds wheels of version `3.0.2+vpic.2026.11`. The release
+`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. The release
 lists each wheel's SHA-256 in its notes and in `SHA256SUMS`.
 `ultravin.provenance()` reports the month inside the wheel.
 
