@@ -107,7 +107,7 @@ installs it through `astral-sh/setup-uv`, pinned to a commit SHA.
 
 ## h. CVEs in `psycopg[binary]`'s bundled libpq
 
-`pyproject.toml:32`. SCA tools (pip-audit, Trivy, OSV, Snyk) periodically report
+`pyproject.toml:23`. SCA tools (pip-audit, Trivy, OSV, Snyk) periodically report
 libpq or OpenSSL advisories against `psycopg-binary`, because its wheels bundle
 their own copies of those libraries rather than linking the system ones, and the
 bundled copies lag distro patching. The dependency is in the `dev` dependency

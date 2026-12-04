@@ -4,8 +4,10 @@ One workflow publishes: `.github/workflows/vpic-release.yaml`. It creates a
 GitHub release of three wheels for a vPIC month, from `master`, after the wheel
 matches NHTSA's unmodified `spvindecode`. Nothing uploads a wheel to a package
 index or publishes the Rust crate. CI (`.github/workflows/ci.yaml`) and the
-security scans (`.github/workflows/security.yaml`) only check code. The steps
-from a new month to a release are in the README, under "This fork".
+security scans (`.github/workflows/security.yaml`) check code. On `master`, the
+`cargo-audit` job also opens an issue for each advisory on its weekly run and
+closes the issues whose advisory no longer applies. The steps from a new month
+to a release are in the README, under "This fork".
 
 ## Versions come from tags
 
