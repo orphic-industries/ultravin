@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Prove an INSTALLED ultravin artifact actually decodes — the release smoke gate.
 
-Nothing in the release pipeline imports a built wheel before publishing, yet
-build.rs can emit a wheel that imports fine but decodes nothing (its empty-data
-stub, used when vpic.rkyv is absent at build time). Given one or more built
+`make wheel-smoke` runs it, and `vpic-release.yaml` runs it on every wheel
+before it publishes, because build.rs can emit a wheel that imports fine but
+decodes nothing (its empty-data stub, used when vpic.rkyv is absent at build
+time). Given one or more built
 artifacts (wheels or an sdist) on argv, this: builds a throwaway venv, pip
 installs the artifact into it, and runs decode assertions *inside that venv* from
 a pristine temp dir — so the repo's python/ultravin/ source tree can never shadow
 the installed package. A dead artifact fails the gate (nonzero exit).
 
-stdlib only, cross-platform: it runs on the Windows and macOS release runners too.
+stdlib only, cross-platform: it runs on Windows and macOS too.
 
 Assertions run in the venv by re-executing a copy of this file with --in-venv:
 the compiled extension lives in the venv, not in the interpreter that launched
