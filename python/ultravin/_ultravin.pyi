@@ -17,13 +17,8 @@ class ArrowArraySource(Protocol):
 
     def __arrow_c_array__(self, requested_schema: object | None = None) -> tuple[object, object]: ...
 
-class _BytesWriter(Protocol):
-    """What `_write_batch_jsonl` writes to: only `write(bytes)` is called."""
-
-    def write(self, data: bytes, /) -> object: ...
-
 class _BatchTuner:
-    """Internal predictive JSONL chunk controller for ``decode-batch --jsonl``."""
+    """Predictive JSONL chunk controller, for the predictor's calibration and benchmarks."""
 
     def __init__(self, *, memory_bytes: int) -> None: ...
     def next_rows(self) -> int: ...
@@ -126,15 +121,12 @@ def _decode_batch_jsonl(
     full: bool = False,
     now: datetime | None = None,
 ) -> str: ...
-def _write_batch_jsonl(
-    vins: list[str],
-    out: _BytesWriter,
-    *,
-    years: list[int | None] | None = None,
-    full: bool = False,
-    now: datetime | None = None,
-    memory_bytes: int = 8 << 20,
-) -> None: ...
+def _cli(args: list[str]) -> int:
+    """Run the ``ultravin`` command line ``args`` (program name first); returns its exit code.
+
+    Reads and writes the process's own stdin, stdout and stderr, not ``sys.stdout``.
+    """
+
 def provenance() -> dict[str, str]:
     """Return ``data_month``, ``artifact_blake3``, and ``decoder_version``."""
 
@@ -149,6 +141,38 @@ def elements() -> list[dict[str, Any]]:
 
     Keys: ``variable``, ``element_id``, ``group_name``, ``code``, ``data_type``,
     ``decode``. Exposed as the ``ultravin.ELEMENTS`` mapping, keyed by variable.
+    """
+
+def lookup(table: str) -> list[dict[str, Any]]:
+    """Every row of one vPIC lookup table, such as ``make`` or ``bodystyle``, by id.
+
+    Keys: ``id``, ``name``. The name is spelled as the table spells it
+    (``Ford``), not as a decode labels it (``FORD``), trailing spaces included.
+    Raises ``ValueError`` when ``table`` is not one of vPIC's lookup tables.
+    """
+
+def models() -> list[dict[str, Any]]:
+    """Every row of vPIC's ``model`` table, by id.
+
+    Keys: ``id``, ``name``, ``make_ids`` and ``vehicle_type_ids``. vPIC links a
+    model to its makes many to many, so ``make_ids`` is a list.
+    ``vehicle_type_ids`` holds the vehicle types of the WMIs whose VIN schemas
+    decode the model, sorted, and is empty when no decode pattern names it.
+    The first call scans the decode patterns once; later calls reuse the scan.
+    """
+
+def wmis() -> list[dict[str, Any]]:
+    """Every WMI row, sorted by WMI, including rows whose publication date hasn't arrived.
+
+    Decoding skips an unpublished WMI, so a VIN under one decodes with error 7.
+    Keys: ``wmi``, ``manufacturer_id``, ``manufacturer``, ``vehicle_type_id``,
+    ``vehicle_type``, ``truck_type`` (``"light"`` for vPIC truck type 1,
+    ``"heavy"`` for 2, ``None`` when vPIC gives none) and ``filed_years``, the model
+    years of the WMI's VIN schemas merged into ``(first, last)`` tuples, where
+    ``last`` is ``None`` for an open span. Raises ``ValueError``, naming the
+    WMI, when a WMI appears twice, has no manufacturer or vehicle type, names
+    one with no name, has another truck type, or has a VIN schema whose years
+    run backwards.
     """
 
 def generate(

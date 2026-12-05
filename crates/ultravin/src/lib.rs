@@ -14,6 +14,8 @@ pub mod adaptive;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
 mod checkdigit;
+#[cfg(feature = "cli")]
+pub mod cli;
 mod conversion;
 pub mod cover;
 pub mod db;
@@ -59,6 +61,8 @@ pub use ids::{
     all_public_ids, decode_batch_ids, decode_batch_ids_at, resolve_columns, resolve_ids,
     ColumnSpec, ColumnValues, IdMeta, IdsBatch, IdsDType,
 };
+#[doc(hidden)]
+pub use json::JsonEncoding;
 pub use jsonl_write::WriteJsonlError;
 pub use matcher::sqlwild_to_regex;
 pub use native_auto::{
@@ -525,16 +529,25 @@ impl Db {
         years: Option<&[Option<i32>]>,
         now_micros: i64,
     ) -> Vec<DecodeResult<'_>> {
-        let mut out: Vec<_> = inputs.iter().map(|_| None).collect();
-        self.decode_batch_stream_at(inputs, years, now_micros, |mut batch| {
-            for (index, result) in batch.take() {
-                out[index] = Some(result);
-            }
-        })
+        if inputs.len() < STREAM_MIN_ROWS {
+            return batch_at(self, inputs, years, now_micros, |_, r| r.full());
+        }
+        let mut out = DirectOut::new(inputs.len());
+        let writer = out.writer();
+        self.batch_stream_at(
+            inputs,
+            years,
+            now_micros,
+            |batch| {
+                for (index, result) in batch.take() {
+                    // SAFETY: each input index appears in exactly one batch.
+                    unsafe { writer.write(index, result) };
+                }
+            },
+            |_, ()| {},
+        )
         .expect("native decode workers");
-        out.into_iter()
-            .map(|result| result.expect("every input is decoded"))
-            .collect()
+        out.into_vec()
     }
 
     /// [`Db::decode_batch_at`], but each batch of results is lent to
@@ -576,6 +589,35 @@ impl Db {
         )
     }
 
+    /// [`Self::decode_batch_stream_at`] over `&str` slices for `ultravin-py`,
+    /// avoiding one heap `String` per input VIN. Not part of the API.
+    #[doc(hidden)]
+    pub fn decode_batch_stream_strs_at<'db, F>(
+        &'db self,
+        inputs: &[&str],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        mut consume: F,
+    ) -> Result<(), NativeStreamError>
+    where
+        F: for<'batch> FnMut(NativeBatch<'batch, 'db>),
+    {
+        if inputs.len() < STREAM_MIN_ROWS {
+            let mut results = batch_at(self, inputs, years, now_micros, |_, r| Some(r.full()));
+            if !results.is_empty() {
+                consume(NativeBatch::whole(&mut results));
+            }
+            return Ok(());
+        }
+        self.batch_stream_at(
+            inputs,
+            years,
+            now_micros,
+            |_| {},
+            |batch, ()| consume(batch),
+        )
+    }
+
     /// [`Db::decode_batch_stream_at`] with a converter run on the workers,
     /// streaming every call however short.
     pub(crate) fn batch_stream_at<'db, S, T, C, F>(
@@ -589,13 +631,13 @@ impl Db {
     where
         S: AsRef<str> + Sync,
         T: Send,
-        C: Fn(&NativeBatch<'_, 'db>) -> T + Sync,
+        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
         F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
     {
         let order = install_batch_work(|| locality_order(inputs));
         self.stream_at(
             inputs,
-            Some(&order),
+            order.as_deref(),
             native_stream::Years::each(years),
             now_micros,
             native_auto::batch_config(inputs.len()),
@@ -603,6 +645,43 @@ impl Db {
             convert,
             consume,
         )
+    }
+
+    /// [`Self::batch_stream_at`] reusing a caller-owned result table across chunks.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn batch_stream_with_table_at<'db, S, T, C, F>(
+        &'db self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        table: &result_cache::Table<'db>,
+        convert: C,
+        mut consume: F,
+    ) -> Result<(), NativeStreamError>
+    where
+        S: AsRef<str> + Sync,
+        T: Send,
+        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
+        F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
+    {
+        let order = install_batch_work(|| locality_order(inputs));
+        match self.stream_with_table_at_try(
+            inputs,
+            order.as_deref(),
+            native_stream::Years::each(years),
+            now_micros,
+            native_auto::batch_config(inputs.len()),
+            table,
+            convert,
+            |batch, output| {
+                consume(batch, output);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(native_stream::StreamConsumerError::Stream(err)) => Err(err),
+            Err(native_stream::StreamConsumerError::Consumer(never)) => match never {},
+        }
     }
 
     /// [`Db::decode_batch_stream_at`], but `convert` turns each result into a
@@ -633,7 +712,7 @@ impl Db {
             }
             return Ok(());
         }
-        let convert = |batch: &NativeBatch<'_, 'db>| {
+        let convert = |batch: &mut NativeBatch<'_, 'db>| {
             let values = batch.iter().map(&convert);
             batch.input_indices().zip(values).collect::<Vec<_>>()
         };
@@ -654,23 +733,49 @@ impl Db {
         years: Option<&[Option<i32>]>,
         now_micros: i64,
         convert: C,
-        mut consume: F,
+        consume: F,
     ) -> Result<(), NativeStreamError>
     where
         T: Send,
         C: Fn(&DecodeResult<'db>, bool) -> T + Sync,
         F: FnMut(Vec<(usize, Option<u64>, T)>),
     {
+        self.decode_batch_map_ids_slice_at(
+            inputs,
+            years,
+            now_micros,
+            |_, r, rep| convert(r, rep),
+            consume,
+        )
+    }
+
+    /// [`Self::decode_batch_map_ids_at`] over any `&[S]` (`&str`, `String`),
+    /// passing each row's input index to `convert`. Not part of the API.
+    #[doc(hidden)]
+    pub fn decode_batch_map_ids_slice_at<'db, S, T, C, F>(
+        &'db self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        convert: C,
+        mut consume: F,
+    ) -> Result<(), NativeStreamError>
+    where
+        S: AsRef<str> + Sync,
+        T: Send,
+        C: Fn(usize, &DecodeResult<'db>, bool) -> T + Sync,
+        F: FnMut(Vec<(usize, Option<u64>, T)>),
+    {
         if inputs.len() < STREAM_MIN_ROWS {
             let values = batch_at(self, inputs, years, now_micros, |i, r| {
-                (i, None, convert(&r.full(), false))
+                (i, None, convert(i, &r.full(), false))
             });
             if !values.is_empty() {
                 consume(values);
             }
             return Ok(());
         }
-        let convert = |batch: &NativeBatch<'_, 'db>| {
+        let convert = |batch: &mut NativeBatch<'_, 'db>| {
             // Recent ids of the batch; a repeat it forgets is converted again.
             let mut seen = [u64::MAX; 64];
             let rows = batch.input_indices().zip(batch.iter());
@@ -679,7 +784,7 @@ impl Db {
                     let slot = &mut seen[id as usize % seen.len()];
                     let repeat = *slot == id;
                     *slot = id;
-                    (index, Some(id), convert(result, repeat))
+                    (index, Some(id), convert(index, result, repeat))
                 })
                 .collect::<Vec<_>>()
         };
@@ -688,49 +793,50 @@ impl Db {
         })
     }
 
-    /// [`Db::decode_batch_map_at`] collected in input order, streaming only
-    /// calls of at least `stream_min_rows`.
-    fn batch_map_at<'db, T: Send>(
-        &'db self,
-        inputs: &[String],
-        years: Option<&[Option<i32>]>,
-        now_micros: i64,
-        stream_min_rows: usize,
-        convert: impl Fn(&DecodeResult<'db>) -> T + Sync,
-    ) -> Vec<T> {
-        if inputs.len() < stream_min_rows {
-            return batch_at(self, inputs, years, now_micros, |_, r| convert(&r.full()));
-        }
-        let mut out: Vec<Option<T>> = inputs.iter().map(|_| None).collect();
-        self.decode_batch_map_at(inputs, years, now_micros, convert, |values| {
-            for (index, value) in values {
-                out[index] = Some(value);
-            }
-        })
-        .expect("native decode workers");
-        out.into_iter()
-            .map(|value| value.expect("every input is decoded"))
-            .collect()
-    }
-
     /// JSON of every input, full or flat: an array, or with `jsonl` one
     /// object per line, each line ending in a newline. Workers write each
     /// row's text, once per result id they see, and the decoder pool copies
     /// the rows into place.
-    fn batch_json_at(
+    #[doc(hidden)]
+    pub fn batch_json_slice_at<S: AsRef<str> + Sync>(
         &self,
-        inputs: &[String],
+        inputs: &[S],
         years: Option<&[Option<i32>]>,
         now_micros: i64,
         full: bool,
         jsonl: bool,
     ) -> String {
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        json::join(batches, jsonl)
+    }
+
+    /// [`Self::batch_json_slice_at`] returning [`JsonEncoding`] so `ultravin-py`
+    /// can hand pure-ASCII or Latin-1 batches directly to CPython's fast decoders.
+    #[doc(hidden)]
+    pub fn batch_json_for_python_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+        jsonl: bool,
+    ) -> JsonEncoding {
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        json::join_for_python(batches, jsonl)
+    }
+
+    fn batch_json_rows_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+    ) -> Vec<json::BatchRows> {
         let encode = |result: &DecodeResult<'_>, out: &mut Vec<u8>| {
             if full {
                 json::encode_into(self, result, out);
             } else {
-                serde_json::to_writer(out, &self.flatten(result))
-                    .expect("FlatResult is infallibly serializable");
+                json::encode_flat_into(self, result, out);
             }
         };
         let min_rows = if full {
@@ -744,12 +850,11 @@ impl Db {
                 let text = if full {
                     json::encode(self, &result).into_bytes()
                 } else {
-                    serde_json::to_vec(&self.flatten(&result))
-                        .expect("FlatResult is infallibly serializable")
+                    json::encode_flat(self, &result).into_bytes()
                 };
-                (i, json::Row::whole(&result, text))
+                (i, text)
             });
-            return json::join(vec![rows], jsonl);
+            return vec![json::BatchRows::from_whole(rows)];
         }
         let tables = json::Rows::default();
         let mut batches = Vec::with_capacity(inputs.len().div_ceil(64));
@@ -763,7 +868,7 @@ impl Db {
         .expect("native decode workers");
         // The join frees each batch's text once written; tables would keep some.
         drop(tables);
-        json::join(batches, jsonl)
+        batches
     }
 
     /// [`decode_batch_flat`](fn@decode_batch_flat) against this database.
@@ -776,19 +881,67 @@ impl Db {
     }
 
     /// [`Db::decode_batch_flat`] at an explicit instant.
-    pub fn decode_batch_flat_at(
-        &self,
+    pub fn decode_batch_flat_at<'db>(
+        &'db self,
         inputs: &[String],
         years: Option<&[Option<i32>]>,
         now_micros: i64,
-    ) -> Vec<FlatResult<'_>> {
-        self.batch_map_at(inputs, years, now_micros, FLAT_STREAM_MIN_ROWS, |result| {
-            self.flatten(result)
-        })
+    ) -> Vec<FlatResult<'db>> {
+        if inputs.len() < FLAT_STREAM_MIN_ROWS {
+            return batch_at(self, inputs, years, now_micros, |_, r| {
+                self.flatten(&r.full())
+            });
+        }
+        let mut out = DirectOut::<FlatResult<'db>>::new(inputs.len());
+        let writer = out.writer();
+        self.batch_stream_at(
+            inputs,
+            years,
+            now_micros,
+            |batch| {
+                for (index, result) in batch.input_indices().zip(batch.iter()) {
+                    // SAFETY: each input index appears in exactly one batch.
+                    unsafe { writer.write(index, self.flatten(result)) };
+                }
+            },
+            |_, ()| {},
+        )
+        .expect("native decode workers");
+        out.into_vec()
     }
 
     /// `result` as a [`FlatResult`], as `FlatResult::from` makes it.
     pub fn flatten<'a>(&self, result: &DecodeResult<'a>) -> FlatResult<'a> {
+        let attributes = if self.unique_public_variables() {
+            let mut attrs: Vec<(&'a str, FlatValue)> = Vec::with_capacity(result.elements.len());
+            let mut previous: Option<i32> = None;
+            for e in result.elements.iter() {
+                if previous == Some(e.element_id) {
+                    if let Some((_, FlatValue::Many(list))) = attrs.last_mut() {
+                        list.push(e.value.as_ref().to_owned());
+                    }
+                } else {
+                    previous = Some(e.element_id);
+                    let val = e.value.as_ref().to_owned();
+                    attrs.push((
+                        e.variable,
+                        if tables::is_exempt(e.element_id) {
+                            FlatValue::Many(vec![val])
+                        } else {
+                            FlatValue::One(val)
+                        },
+                    ));
+                }
+            }
+            attrs
+        } else {
+            flat_values(flatten_values(
+                result
+                    .elements
+                    .iter()
+                    .map(|e| (e.variable, e.element_id, e.value.as_ref().to_owned())),
+            ))
+        };
         FlatResult {
             vin: result.vin.clone(),
             wmi: result.wmi.clone(),
@@ -797,7 +950,7 @@ impl Db {
             error_codes: result.error_codes.clone(),
             check_digit_valid: result.check_digit_valid,
             corrected_vin: result.corrected_vin.clone(),
-            attributes: flat_values(self.flatten_map(result, |e| e.value.to_string())),
+            attributes,
         }
     }
 
@@ -815,6 +968,79 @@ impl Db {
             flatten_unique_variables(values)
         } else {
             flatten_values(values)
+        }
+    }
+}
+
+/// Output vector written directly into disjoint input-order slots by stream
+/// workers, avoiding intermediate `Vec<Option<T>>` scatter and second-Vec copies.
+/// Tracks initialized slots so a worker panic cleanly drops only written values.
+struct DirectOut<T> {
+    buf: Vec<std::mem::MaybeUninit<T>>,
+    init: Vec<bool>,
+}
+
+struct DirectWriter<T> {
+    buf: *mut std::mem::MaybeUninit<T>,
+    init: *mut bool,
+}
+
+// SAFETY: callers write each disjoint input index at most once before `into_vec`.
+unsafe impl<T: Send> Send for DirectWriter<T> {}
+unsafe impl<T: Send> Sync for DirectWriter<T> {}
+
+impl<T> DirectWriter<T> {
+    /// Write `value` into slot `index`.
+    ///
+    /// # Safety
+    /// `index` must be in bounds and written at most once across all threads.
+    #[inline]
+    unsafe fn write(&self, index: usize, value: T) {
+        (*self.buf.add(index)).write(value);
+        *self.init.add(index) = true;
+    }
+}
+
+impl<T> DirectOut<T> {
+    fn new(len: usize) -> Self {
+        let mut buf = Vec::with_capacity(len);
+        // SAFETY: `MaybeUninit<T>` requires no initialization.
+        unsafe { buf.set_len(len) };
+        Self {
+            buf,
+            init: vec![false; len],
+        }
+    }
+
+    fn writer(&mut self) -> DirectWriter<T> {
+        DirectWriter {
+            buf: self.buf.as_mut_ptr(),
+            init: self.init.as_mut_ptr(),
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<T> {
+        assert!(
+            self.init.iter().all(|&ready| ready),
+            "every input is decoded"
+        );
+        // Take ownership of the buffer so `Drop` does not drop the moved values.
+        let buf = std::mem::take(&mut self.buf);
+        self.init.clear();
+        let mut buf = std::mem::ManuallyDrop::new(buf);
+        // SAFETY: every element in `0..len` was initialized (asserted above),
+        // and `MaybeUninit<T>` has identical size and alignment to `T`.
+        unsafe { Vec::from_raw_parts(buf.as_mut_ptr().cast::<T>(), buf.len(), buf.capacity()) }
+    }
+}
+
+impl<T> Drop for DirectOut<T> {
+    fn drop(&mut self) {
+        for (slot, &ready) in self.buf.iter_mut().zip(&self.init) {
+            if ready {
+                // SAFETY: `ready` is set only immediately after `slot.write(...)`.
+                unsafe { slot.assume_init_drop() };
+            }
         }
     }
 }
@@ -916,14 +1142,29 @@ fn year_at(years: Option<&[Option<i32>]>, i: usize) -> Option<i32> {
 /// prefixes costs microseconds against that. Output order is restored before
 /// return; only the visiting order changes, and a decode depends on nothing but
 /// its own VIN, so results are unaffected.
-fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Vec<u32> {
+/// Returns `None` when `inputs` is already sorted by `locality_key`, avoiding
+/// the sort and the index indirection vector altogether.
+fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Option<Vec<u32>> {
     use rayon::prelude::*;
 
+    let mut prev = 0u64;
+    let mut sorted = true;
+    for input in inputs {
+        let key = locality_key(input.as_ref());
+        if key < prev {
+            sorted = false;
+            break;
+        }
+        prev = key;
+    }
+    if sorted {
+        return None;
+    }
     let mut order: Vec<u32> = (0..inputs.len() as u32).collect();
     // The WMI is the first three characters; the next five pick the schema's
     // pattern keys, so sorting on the descriptor prefix clusters both.
     order.par_sort_unstable_by_key(|&i| locality_key(inputs[i as usize].as_ref()));
-    order
+    Some(order)
 }
 
 fn locality_key(input: &str) -> u64 {
@@ -938,8 +1179,8 @@ fn locality_key(input: &str) -> u64 {
 /// input-order slot. The sorted work list contains disjoint safe references and
 /// never owns a result. On panic, initialized `Option`s drop normally and empty
 /// slots do nothing; successful extraction performs only shallow moves.
-fn collect_in_input_order<T: Send>(
-    inputs: &[String],
+fn collect_in_input_order<S: AsRef<str> + Sync, T: Send>(
+    inputs: &[S],
     decode: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
     use rayon::prelude::*;
@@ -967,10 +1208,10 @@ fn collect_in_input_order<T: Send>(
     let mut work: Vec<_> = slots.iter_mut().enumerate().collect();
     #[cfg(feature = "stage-trace")]
     stage_trace::serial("decode_locality_sort", batch_id, inputs.len(), || {
-        work.par_sort_unstable_by_key(|(index, _)| locality_key(&inputs[*index]));
+        work.par_sort_unstable_by_key(|(index, _)| locality_key(inputs[*index].as_ref()));
     });
     #[cfg(not(feature = "stage-trace"))]
-    work.par_sort_unstable_by_key(|(index, _)| locality_key(&inputs[*index]));
+    work.par_sort_unstable_by_key(|(index, _)| locality_key(inputs[*index].as_ref()));
     #[cfg(feature = "stage-trace")]
     if batch_id.is_some() {
         let mut parallel_span = stage_trace::WorkerSpan::new("decode_parallel", batch_id);
@@ -1008,9 +1249,9 @@ fn collect_in_input_order<T: Send>(
 /// The short batch calls' body: decode every input in parallel over the
 /// shared archive, uncached, mapped through `shape` with its input index.
 /// Output order matches `inputs`.
-fn batch_at<'a, T: Send>(
+fn batch_at<'a, S: AsRef<str> + Sync, T: Send>(
     db: &'a Db,
-    inputs: &[String],
+    inputs: &[S],
     years: Option<&[Option<i32>]>,
     now_micros: i64,
     shape: impl Fn(usize, RawResult<'a>) -> T + Sync,
@@ -1021,7 +1262,7 @@ fn batch_at<'a, T: Send>(
             let year = year_at(years, i);
             shape(
                 i,
-                decode_items(db, &inputs[i], now_micros, current_year, year),
+                decode_items(db, inputs[i].as_ref(), now_micros, current_year, year),
             )
         })
     })
@@ -1041,13 +1282,13 @@ pub fn decode_json_at(input: &str, year: Option<i32>, now_micros: i64) -> String
 
 /// [`decode_json`] with the [`FlatResult`] shape.
 pub fn decode_json_flat(input: &str, year: Option<i32>) -> String {
-    serde_json::to_string(&decode_flat(input, year)).expect("FlatResult is infallibly serializable")
+    decode_json_flat_at(input, year, now_micros())
 }
 
 /// [`decode_json_flat`] at an explicit instant.
 pub fn decode_json_flat_at(input: &str, year: Option<i32>, now_micros: i64) -> String {
-    serde_json::to_string(&decode_flat_at(input, year, now_micros))
-        .expect("FlatResult is infallibly serializable")
+    let db = Db::embedded();
+    json::encode_flat(db, &db.decode_at(input, year, now_micros))
 }
 
 /// Decode many VINs to a single compact JSON array string, in parallel.
@@ -1069,7 +1310,7 @@ pub fn decode_batch_json_at(
     years: Option<&[Option<i32>]>,
     now_micros: i64,
 ) -> String {
-    Db::embedded().batch_json_at(inputs, years, now_micros, true, false)
+    Db::embedded().batch_json_slice_at(inputs, years, now_micros, true, false)
 }
 
 /// [`decode_batch_json`] with the [`FlatResult`] shape.
@@ -1083,7 +1324,7 @@ pub fn decode_batch_json_flat_at(
     years: Option<&[Option<i32>]>,
     now_micros: i64,
 ) -> String {
-    Db::embedded().batch_json_at(inputs, years, now_micros, false, false)
+    Db::embedded().batch_json_slice_at(inputs, years, now_micros, false, false)
 }
 
 /// Decode a batch as newline-delimited JSON, including a trailing newline.
@@ -1093,7 +1334,7 @@ pub fn decode_batch_jsonl_at(
     now_micros: i64,
     full: bool,
 ) -> String {
-    Db::embedded().batch_json_at(inputs, years, now_micros, full, true)
+    Db::embedded().batch_json_slice_at(inputs, years, now_micros, full, true)
 }
 
 /// One decode pass (a single `spvindecode_core` invocation): its items (with the
@@ -1501,12 +1742,23 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
     }))
 }
 
-/// The `source` text of every default record. A static has its own address,
-/// so an element borrowing exactly these bytes is a record copy.
-static DEFAULT_RECORD_SOURCE: [u8; 7] = *b"Default";
+/// The `source` text of every default record. Wrapping it in `UnsafeCell`
+/// places the static in a mutable data section so LLVM `ConstantMerge` and
+/// linker string-merging can never fold an identical `"Default"` literal onto
+/// its address; borrowing these exact bytes therefore unambiguously identifies
+/// a default record copy.
+struct UniqueRecordSource(std::cell::UnsafeCell<[u8; 7]>);
+
+// SAFETY: the bytes inside are never mutated after initialization.
+unsafe impl Sync for UniqueRecordSource {}
+
+static DEFAULT_RECORD_SOURCE: UniqueRecordSource =
+    UniqueRecordSource(std::cell::UnsafeCell::new(*b"Default"));
 
 fn default_record_source() -> &'static str {
-    std::str::from_utf8(&DEFAULT_RECORD_SOURCE).expect("ASCII")
+    // SAFETY: `DEFAULT_RECORD_SOURCE` is immutable ASCII for the process lifetime.
+    let bytes = unsafe { &*DEFAULT_RECORD_SOURCE.0.get() };
+    std::str::from_utf8(bytes).expect("ASCII")
 }
 
 /// Empty `elements`, skipping the drop checks of default record copies: every
@@ -1524,7 +1776,7 @@ pub(crate) fn clear_elements(elements: &mut Vec<DecodedElement<'_>>) {
             let is_record = matches!(
                 &(*element).source,
                 std::borrow::Cow::Borrowed(source)
-                    if std::ptr::eq(source.as_ptr(), DEFAULT_RECORD_SOURCE.as_ptr())
+                    if std::ptr::eq(source.as_ptr(), DEFAULT_RECORD_SOURCE.0.get().cast::<u8>())
             );
             if !is_record {
                 std::ptr::drop_in_place(element);
@@ -3142,7 +3394,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     fn a_stream_started_on_the_decoder_pool_is_refused() {
         if !db().is_loaded() {
             return;
@@ -3152,9 +3403,12 @@ mod tests {
             batch_pool().install(|| decode_batch_at(&inputs, None, 0).len())
         });
         let payload = started.expect_err("refused");
-        assert!(payload
+        let message = payload
             .downcast_ref::<&str>()
-            .is_some_and(|message| message.contains("decoder-pool thread")));
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(message.contains("decoder-pool thread"), "{message}");
     }
 
     #[test]

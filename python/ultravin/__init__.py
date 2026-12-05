@@ -12,7 +12,6 @@ from ultravin._ultravin import (
     __version__,
     _BatchTuner as _BatchTuner,
     _decode_batch_jsonl as _decode_batch_jsonl,
-    _write_batch_jsonl as _write_batch_jsonl,
     cover_vins,
     decode,
     decode_batch,
@@ -21,11 +20,14 @@ from ultravin._ultravin import (
     decode_json,
     decode_stream,
     generate,
+    lookup,
+    models,
     pairwise,
     predict_batch_size,
     provenance,
     seeded,
     sweep,
+    wmis,
 )
 
 #: Variable names whose `attributes` value is always a list, even at length one —
@@ -49,11 +51,14 @@ __all__ = [
     "decode_json",
     "decode_stream",
     "generate",
+    "lookup",
+    "models",
     "pairwise",
     "predict_batch_size",
     "provenance",
     "seeded",
     "sweep",
+    "wmis",
 ]
 
 

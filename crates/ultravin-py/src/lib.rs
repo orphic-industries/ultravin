@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::cell::{OnceCell, RefCell};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,10 @@ use arrow_array::{
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError as ArrowRsError, DataType, Field, Fields, Schema, SchemaRef};
 use pyo3::exceptions::{PyImportError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCapsule, PyDateTime, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDateTime, PyDict, PyList, PyString, PyTuple};
 
 use ultravin::adaptive::{BatchFeedback, BatchRebatcher};
 use ultravin::parquet_io::{
@@ -64,6 +65,21 @@ thread_local! {
     /// The same finite archive variable names recur in every flat dictionary.
     /// This cache has the same interpreter constraints as ELEM_TEMPLATES above.
     static FLAT_KEYS: OnceCell<FxMap<&'static str, Py<PyString>>> = const { OnceCell::new() };
+    /// Shared immutable static strings for element template metadata (`group_name`,
+    /// `data_type`, `decode`, `code`) so repeated strings share one Python object.
+    static STATIC_STRS: RefCell<FxMap<&'static str, Py<PyString>>> = RefCell::new(FxMap::default());
+}
+
+fn static_py_str<'py>(py: Python<'py>, text: &'static str) -> Bound<'py, PyString> {
+    let cached = STATIC_STRS.with(|cache| cache.borrow().get(text).map(|s| s.clone_ref(py)));
+    if let Some(s) = cached {
+        return s.into_bound(py);
+    }
+    let s = PyString::new(py, text);
+    STATIC_STRS.with(|cache| {
+        cache.borrow_mut().insert(text, s.clone().unbind());
+    });
+    s
 }
 
 /// FxHash (rustc's own hasher): the dict paths look up trusted, short keys
@@ -110,18 +126,18 @@ type FxMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault
 /// after copying; the cached dictionary itself is never exposed or modified.
 fn make_element_template<'py>(
     py: Python<'py>,
-    e: &DecodedElement<'_>,
+    e: &DecodedElement<'static>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     let none = py.None();
-    d.set_item(intern!(py, "group_name"), e.group_name)?;
-    d.set_item(intern!(py, "variable"), e.variable)?;
+    d.set_item(intern!(py, "group_name"), static_py_str(py, e.group_name))?;
+    d.set_item(intern!(py, "variable"), static_py_str(py, e.variable))?;
     d.set_item(intern!(py, "value"), &none)?;
     d.set_item(intern!(py, "element_id"), e.element_id)?;
     d.set_item(intern!(py, "attribute_id"), &none)?;
-    d.set_item(intern!(py, "code"), e.code)?;
-    d.set_item(intern!(py, "data_type"), e.data_type)?;
-    d.set_item(intern!(py, "decode"), e.decode)?;
+    d.set_item(intern!(py, "code"), static_py_str(py, e.code))?;
+    d.set_item(intern!(py, "data_type"), static_py_str(py, e.data_type))?;
+    d.set_item(intern!(py, "decode"), static_py_str(py, e.decode))?;
     d.set_item(intern!(py, "source"), intern!(py, "Pattern"))?;
     d.set_item(intern!(py, "pattern_id"), &none)?;
     d.set_item(intern!(py, "vin_schema_id"), &none)?;
@@ -132,7 +148,10 @@ fn make_element_template<'py>(
     Ok(d)
 }
 
-fn element_template<'py>(py: Python<'py>, e: &DecodedElement<'_>) -> PyResult<Bound<'py, PyDict>> {
+fn element_template<'py>(
+    py: Python<'py>,
+    e: &DecodedElement<'static>,
+) -> PyResult<Bound<'py, PyDict>> {
     let Ok(id) = usize::try_from(e.element_id) else {
         return make_element_template(py, e);
     };
@@ -179,10 +198,20 @@ fn source_to_python<'py>(py: Python<'py>, source: &str) -> Bound<'py, PyString> 
     }
 }
 
-fn elem_to_dict<'py>(py: Python<'py>, e: &DecodedElement<'_>) -> PyResult<Bound<'py, PyDict>> {
+fn elem_to_dict<'py>(py: Python<'py>, e: &DecodedElement<'static>) -> PyResult<Bound<'py, PyDict>> {
     let d = element_template(py, e)?;
-    d.set_item(intern!(py, "value"), e.value.as_ref())?;
-    d.set_item(intern!(py, "attribute_id"), e.attribute_id.as_ref())?;
+    let val = if e.value.as_ref() == "Not Applicable" {
+        intern!(py, "Not Applicable").clone()
+    } else {
+        PyString::new(py, e.value.as_ref())
+    };
+    d.set_item(intern!(py, "value"), val)?;
+    let attr_id = if e.attribute_id.as_ref() == "0" {
+        intern!(py, "0").clone()
+    } else {
+        PyString::new(py, e.attribute_id.as_ref())
+    };
+    d.set_item(intern!(py, "attribute_id"), attr_id)?;
     // Pattern is the common source and is already in the private template.
     if e.source != "Pattern" {
         d.set_item(
@@ -192,35 +221,252 @@ fn elem_to_dict<'py>(py: Python<'py>, e: &DecodedElement<'_>) -> PyResult<Bound<
     }
     d.set_item(intern!(py, "pattern_id"), e.pattern_id)?;
     d.set_item(intern!(py, "vin_schema_id"), e.vin_schema_id)?;
-    d.set_item(intern!(py, "keys"), e.keys.as_ref())?;
+    let keys_str = if e.keys.is_empty() {
+        intern!(py, "").clone()
+    } else {
+        PyString::new(py, e.keys.as_ref())
+    };
+    d.set_item(intern!(py, "keys"), keys_str)?;
     d.set_item(intern!(py, "created_on"), e.created_on)?;
     d.set_item(intern!(py, "wmi_id"), e.wmi_id)?;
     d.set_item(intern!(py, "to_be_qced"), e.to_be_qced)?;
     Ok(d)
 }
 
+#[inline]
+fn ffi_copy_dict<'py>(py: Python<'py>, src: *mut ffi::PyObject) -> PyResult<Bound<'py, PyDict>> {
+    // SAFETY: `src` is a valid `PyDict`; `PyDict_Copy` returns a new dict ref or null on error.
+    let ptr = unsafe { ffi::PyDict_Copy(src) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `ptr` is a non-null owned `PyDict` reference.
+    Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyDict>() })
+}
+
+#[inline]
+fn ffi_set_item(
+    py: Python<'_>,
+    dict: *mut ffi::PyObject,
+    key: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+) -> PyResult<()> {
+    // SAFETY: `dict`, `key`, and `value` are valid Python objects under the GIL.
+    if unsafe { ffi::PyDict_SetItem(dict, key, value) } < 0 {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn ffi_new_list<'py>(py: Python<'py>, len: usize) -> PyResult<Bound<'py, PyList>> {
+    let len = isize::try_from(len)
+        .map_err(|_| PyValueError::new_err("result list exceeds platform size"))?;
+    // SAFETY: `PyList_New` returns a new owned `PyList` reference or null on error.
+    let ptr = unsafe { ffi::PyList_New(len) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `ptr` is a non-null owned `PyList` reference.
+    Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyList>() })
+}
+
+#[inline]
+fn ffi_list_set_steal(
+    py: Python<'_>,
+    list: *mut ffi::PyObject,
+    index: usize,
+    item: Bound<'_, PyAny>,
+) -> PyResult<()> {
+    // SAFETY: `PyList_SetItem` steals the reference from `item.into_ptr()`.
+    if unsafe { ffi::PyList_SetItem(list, index as isize, item.into_ptr()) } < 0 {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn ffi_copy_list<'py>(py: Python<'py>, src: *mut ffi::PyObject) -> PyResult<Bound<'py, PyList>> {
+    // SAFETY: `src` is a valid `PyList`; `PyList_GetSlice` returns a new list ref or null.
+    let len = unsafe { ffi::PyList_Size(src) };
+    let ptr = unsafe { ffi::PyList_GetSlice(src, 0, len) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `ptr` is a non-null owned `PyList` reference.
+    Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyList>() })
+}
+
+/// Interned header/container keys and cached `0` integer for one batch call,
+/// avoiding TLS lookups inside the per-VIN loop.
+struct BatchKeys<'py> {
+    vin: *mut ffi::PyObject,
+    wmi: *mut ffi::PyObject,
+    descriptor: *mut ffi::PyObject,
+    model_year: *mut ffi::PyObject,
+    error_codes: *mut ffi::PyObject,
+    check_digit_valid: *mut ffi::PyObject,
+    corrected_vin: *mut ffi::PyObject,
+    attributes: *mut ffi::PyObject,
+    elements: *mut ffi::PyObject,
+    not_applicable: Bound<'py, PyString>,
+    zero: Bound<'py, PyAny>,
+}
+
+/// GIL-independent handle holding one call's [`BatchKeys`] so streaming
+/// callbacks do not repeat 11 TLS `intern!` lookups per 64-row batch.
+struct OwnedBatchKeys {
+    vin: Py<PyString>,
+    wmi: Py<PyString>,
+    descriptor: Py<PyString>,
+    model_year: Py<PyString>,
+    error_codes: Py<PyString>,
+    check_digit_valid: Py<PyString>,
+    corrected_vin: Py<PyString>,
+    attributes: Py<PyString>,
+    elements: Py<PyString>,
+    not_applicable: Py<PyString>,
+    zero: Py<PyAny>,
+}
+
+impl OwnedBatchKeys {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
+            vin: intern!(py, "vin").clone().unbind(),
+            wmi: intern!(py, "wmi").clone().unbind(),
+            descriptor: intern!(py, "descriptor").clone().unbind(),
+            model_year: intern!(py, "model_year").clone().unbind(),
+            error_codes: intern!(py, "error_codes").clone().unbind(),
+            check_digit_valid: intern!(py, "check_digit_valid").clone().unbind(),
+            corrected_vin: intern!(py, "corrected_vin").clone().unbind(),
+            attributes: intern!(py, "attributes").clone().unbind(),
+            elements: intern!(py, "elements").clone().unbind(),
+            not_applicable: intern!(py, "Not Applicable").clone().unbind(),
+            zero: 0i32.into_pyobject(py)?.into_any().unbind(),
+        })
+    }
+
+    fn borrow<'py>(&self, py: Python<'py>) -> BatchKeys<'py> {
+        BatchKeys {
+            vin: self.vin.as_ptr(),
+            wmi: self.wmi.as_ptr(),
+            descriptor: self.descriptor.as_ptr(),
+            model_year: self.model_year.as_ptr(),
+            error_codes: self.error_codes.as_ptr(),
+            check_digit_valid: self.check_digit_valid.as_ptr(),
+            corrected_vin: self.corrected_vin.as_ptr(),
+            attributes: self.attributes.as_ptr(),
+            elements: self.elements.as_ptr(),
+            not_applicable: self.not_applicable.bind(py).clone(),
+            zero: self.zero.bind(py).clone(),
+        }
+    }
+}
+
+impl<'py> BatchKeys<'py> {
+    fn new(py: Python<'py>) -> PyResult<Self> {
+        Ok(Self {
+            vin: intern!(py, "vin").as_ptr(),
+            wmi: intern!(py, "wmi").as_ptr(),
+            descriptor: intern!(py, "descriptor").as_ptr(),
+            model_year: intern!(py, "model_year").as_ptr(),
+            error_codes: intern!(py, "error_codes").as_ptr(),
+            check_digit_valid: intern!(py, "check_digit_valid").as_ptr(),
+            corrected_vin: intern!(py, "corrected_vin").as_ptr(),
+            attributes: intern!(py, "attributes").as_ptr(),
+            elements: intern!(py, "elements").as_ptr(),
+            not_applicable: intern!(py, "Not Applicable").clone(),
+            zero: 0i32.into_pyobject(py)?.into_any(),
+        })
+    }
+}
+
+#[inline]
+fn make_error_codes<'py>(
+    py: Python<'py>,
+    keys: &BatchKeys<'py>,
+    codes: &[i32],
+) -> PyResult<Bound<'py, PyList>> {
+    if codes == [0] {
+        let list = ffi_new_list(py, 1)?;
+        ffi_list_set_steal(py, list.as_ptr(), 0, keys.zero.clone())?;
+        Ok(list)
+    } else {
+        PyList::new(py, codes)
+    }
+}
+
+#[inline]
+fn copy_error_codes<'py>(
+    py: Python<'py>,
+    keys: &BatchKeys<'py>,
+    codes_is_zero: bool,
+    src: *mut ffi::PyObject,
+) -> PyResult<Bound<'py, PyList>> {
+    if codes_is_zero {
+        let list = ffi_new_list(py, 1)?;
+        ffi_list_set_steal(py, list.as_ptr(), 0, keys.zero.clone())?;
+        Ok(list)
+    } else {
+        ffi_copy_list(py, src)
+    }
+}
+
+type MultiValued = Vec<(Py<PyString>, Py<PyList>)>;
+type BuiltFull<'py> = (Bound<'py, PyDict>, Bound<'py, PyList>, Vec<Py<PyDict>>);
+type BuiltFlat<'py> = (
+    Bound<'py, PyDict>,
+    Bound<'py, PyList>,
+    Bound<'py, PyDict>,
+    MultiValued,
+);
+
 fn result_to_dict<'py>(
     py: Python<'py>,
+    keys: &BatchKeys<'py>,
     r: &DecodeResult<'static>,
     memo: &mut Memo,
-) -> PyResult<Bound<'py, PyDict>> {
+    vin_obj: Option<&Py<PyString>>,
+) -> PyResult<BuiltFull<'py>> {
     let d = memo.header(py)?;
-    d.set_item(intern!(py, "vin"), &r.vin)?;
-    d.set_item(intern!(py, "wmi"), &r.wmi)?;
-    d.set_item(intern!(py, "descriptor"), &r.descriptor)?;
-    d.set_item(intern!(py, "model_year"), r.model_year)?;
-    d.set_item(intern!(py, "error_codes"), &r.error_codes)?;
-    d.set_item(intern!(py, "check_digit_valid"), r.check_digit_valid)?;
-    d.set_item(intern!(py, "corrected_vin"), &r.corrected_vin)?;
-    // Pre-size the element list (one allocation) instead of grow-by-append.
-    let dicts: Vec<Bound<'py, PyDict>> = r
-        .elements
-        .iter()
-        .map(|e| memo.element(py, e))
-        .collect::<PyResult<_>>()?;
-    d.set_item(intern!(py, "elements"), PyList::new(py, dicts)?)?;
+    let dp = d.as_ptr();
+    match vin_obj {
+        Some(v) => ffi_set_item(py, dp, keys.vin, v.as_ptr())?,
+        None => {
+            let v = PyString::new(py, &r.vin);
+            ffi_set_item(py, dp, keys.vin, v.as_ptr())?;
+        }
+    }
+    let wmi = PyString::new(py, &r.wmi);
+    ffi_set_item(py, dp, keys.wmi, wmi.as_ptr())?;
+    let desc = PyString::new(py, &r.descriptor);
+    ffi_set_item(py, dp, keys.descriptor, desc.as_ptr())?;
+    let year = r.model_year.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.model_year, year.as_ptr())?;
+    let error_codes = make_error_codes(py, keys, &r.error_codes)?;
+    ffi_set_item(py, dp, keys.error_codes, error_codes.as_ptr())?;
+    let valid = PyBool::new(py, r.check_digit_valid);
+    ffi_set_item(py, dp, keys.check_digit_valid, valid.as_ptr())?;
+    let corrected = PyString::new(py, &r.corrected_vin);
+    ffi_set_item(py, dp, keys.corrected_vin, corrected.as_ptr())?;
+    let elems = ffi_new_list(py, r.elements.len())?;
+    let mut elem_refs = if memo.on {
+        Vec::with_capacity(r.elements.len())
+    } else {
+        Vec::new()
+    };
+    for (i, e) in r.elements.iter().enumerate() {
+        let ed = memo.element(py, e)?;
+        if memo.on {
+            elem_refs.push(ed.clone().unbind());
+        }
+        ffi_list_set_steal(py, elems.as_ptr(), i, ed.into_any())?;
+    }
+    ffi_set_item(py, dp, keys.elements, elems.as_ptr())?;
     memo.remember_header(&d);
-    Ok(d)
+    Ok((d, error_codes, elem_refs))
 }
 
 /// The default shape: header fields, then one `attributes` dict of
@@ -229,20 +475,36 @@ fn result_to_dict<'py>(
 /// GIL-serial marshalling — see `docs/BENCHMARKS.md`.
 fn flat_to_dict<'py>(
     py: Python<'py>,
+    keys: &BatchKeys<'py>,
     r: &FlatText,
     memo: &mut Memo,
-) -> PyResult<Bound<'py, PyDict>> {
+    vin_obj: Option<&Py<PyString>>,
+) -> PyResult<BuiltFlat<'py>> {
     let d = memo.header(py)?;
-    d.set_item(intern!(py, "vin"), r.text(&r.vin))?;
-    d.set_item(intern!(py, "wmi"), r.text(&r.wmi))?;
-    d.set_item(intern!(py, "descriptor"), r.text(&r.descriptor))?;
-    d.set_item(intern!(py, "model_year"), r.model_year)?;
-    d.set_item(intern!(py, "error_codes"), &r.error_codes)?;
-    d.set_item(intern!(py, "check_digit_valid"), r.check_digit_valid)?;
-    d.set_item(intern!(py, "corrected_vin"), r.text(&r.corrected_vin))?;
-    d.set_item(intern!(py, "attributes"), memo.attributes(py, r)?)?;
+    let dp = d.as_ptr();
+    match vin_obj {
+        Some(v) => ffi_set_item(py, dp, keys.vin, v.as_ptr())?,
+        None => {
+            let v = PyString::new(py, r.text(&r.vin));
+            ffi_set_item(py, dp, keys.vin, v.as_ptr())?;
+        }
+    }
+    let wmi = PyString::new(py, r.text(&r.wmi));
+    ffi_set_item(py, dp, keys.wmi, wmi.as_ptr())?;
+    let desc = PyString::new(py, r.text(&r.descriptor));
+    ffi_set_item(py, dp, keys.descriptor, desc.as_ptr())?;
+    let year = r.model_year.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.model_year, year.as_ptr())?;
+    let error_codes = make_error_codes(py, keys, &r.error_codes)?;
+    ffi_set_item(py, dp, keys.error_codes, error_codes.as_ptr())?;
+    let valid = PyBool::new(py, r.check_digit_valid);
+    ffi_set_item(py, dp, keys.check_digit_valid, valid.as_ptr())?;
+    let corrected = PyString::new(py, r.text(&r.corrected_vin));
+    ffi_set_item(py, dp, keys.corrected_vin, corrected.as_ptr())?;
+    let (attrs, lists) = memo.attributes(py, keys, r)?;
+    ffi_set_item(py, dp, keys.attributes, attrs.as_ptr())?;
     memo.remember_header(&d);
-    Ok(d)
+    Ok((d, error_codes, attrs, lists))
 }
 
 /// A flat result as [`Db::flatten`](ultravin::Db::flatten) makes it, with
@@ -384,14 +646,21 @@ impl Memo {
     /// A flat `attributes` dict: a copy of the first one with the same
     /// names, in the same order (no resize, no new keys), its values
     /// stored again where they differ; or else built key by key.
-    fn attributes<'py>(&mut self, py: Python<'py>, r: &FlatText) -> PyResult<Bound<'py, PyDict>> {
+    /// Also returns any multi-valued `(key, list)` entries so repeat templates
+    /// never need to scan the dict for lists.
+    fn attributes<'py>(
+        &mut self,
+        py: Python<'py>,
+        batch_keys: &BatchKeys<'py>,
+        r: &FlatText,
+    ) -> PyResult<(Bound<'py, PyDict>, MultiValued)> {
         let attributes = &r.attributes;
         if !self.on {
             let dict = PyDict::new(py);
             for (name, value) in attributes {
                 dict.set_item(flat_key(py, name), flat_value(py, r, value)?)?;
             }
-            return Ok(dict);
+            return Ok((dict, Vec::new()));
         }
         use std::hash::Hasher;
         let mut hash = Fx::default();
@@ -404,32 +673,65 @@ impl Memo {
             shape.names.len() == attributes.len()
                 && (shape.names.iter().zip(attributes)).all(|(&a, &(b, _))| std::ptr::eq(a, b))
         });
+        let mut lists = Vec::new();
         if let Some(shape) = shape {
-            let dict = shape.dict.bind(py).copy()?;
+            let dict = ffi_copy_dict(py, shape.dict.as_ptr())?;
             let rows = shape.keys.iter().zip(&shape.values).zip(attributes);
             for ((key, first), (_, value)) in rows {
-                if let (Some(first), ultravin::Flat::One(value)) = (first, value) {
-                    if first
-                        .bind(py)
-                        .to_str()
-                        .is_ok_and(|first| first == r.text(value))
-                    {
-                        continue;
+                match value {
+                    ultravin::Flat::One(v) => {
+                        let text = r.text(v);
+                        if let Some(first) = first {
+                            if first.bind(py).to_str().is_ok_and(|first| first == text) {
+                                continue;
+                            }
+                        }
+                        if text == "Not Applicable" {
+                            ffi_set_item(
+                                py,
+                                dict.as_ptr(),
+                                key.as_ptr(),
+                                batch_keys.not_applicable.as_ptr(),
+                            )?;
+                        } else {
+                            let val = PyString::new(py, text);
+                            ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
+                        }
+                    }
+                    ultravin::Flat::Many(vs) => {
+                        let list = PyList::new(py, vs.iter().map(|v| r.text(v)))?;
+                        ffi_set_item(py, dict.as_ptr(), key.as_ptr(), list.as_ptr())?;
+                        lists.push((key.clone_ref(py), list.unbind()));
                     }
                 }
-                dict.set_item(key.bind(py), flat_value(py, r, value)?)?;
             }
-            return Ok(dict);
+            return Ok((dict, lists));
         }
         let dict = PyDict::new(py);
         let mut keys = Vec::with_capacity(attributes.len());
         let mut values = Vec::with_capacity(attributes.len());
         for (name, value) in attributes {
             let key = flat_key(py, name);
-            let value = flat_value(py, r, value)?;
-            dict.set_item(&key, &value)?;
-            keys.push(key.unbind());
-            values.push(value.cast_into::<PyString>().ok().map(Bound::unbind));
+            match value {
+                ultravin::Flat::One(v) => {
+                    let text = r.text(v);
+                    let val = if text == "Not Applicable" {
+                        batch_keys.not_applicable.clone()
+                    } else {
+                        PyString::new(py, text)
+                    };
+                    ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
+                    keys.push(key.unbind());
+                    values.push(Some(val.unbind()));
+                }
+                ultravin::Flat::Many(vs) => {
+                    let list = PyList::new(py, vs.iter().map(|v| r.text(v)))?;
+                    ffi_set_item(py, dict.as_ptr(), key.as_ptr(), list.as_ptr())?;
+                    lists.push((key.clone().unbind(), list.unbind()));
+                    keys.push(key.unbind());
+                    values.push(None);
+                }
+            }
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = self.shapes.entry(hash) {
             slot.insert(Shape {
@@ -439,7 +741,7 @@ impl Memo {
                 dict: dict.clone().unbind(),
             });
         }
-        Ok(dict)
+        Ok((dict, lists))
     }
 
     /// A full element dict: a copy of the first equal element's, or else
@@ -508,17 +810,143 @@ fn same_element(a: &DecodedElement<'_>, b: &DecodedElement<'_>) -> bool {
         && same(a.decode, b.decode)
 }
 
+/// All input VINs extracted from a Python sequence/iterable into one contiguous
+/// UTF-8 buffer (avoiding one heap `String` per VIN under the GIL), optionally
+/// retaining the original immutable Python `str` objects for already-clean VINs
+/// so `decode_batch` can reuse them with a single `Py_INCREF`.
+struct PyVins {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+    py_vins: Vec<Option<Py<PyString>>>,
+}
+
+impl PyVins {
+    fn extract(vins: &Bound<'_, PyAny>, keep_py: bool) -> PyResult<Self> {
+        if vins.is_instance_of::<PyString>() || vins.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(format!(
+                "vins must be a sequence or iterable of str, not {}",
+                type_name(vins)
+            )));
+        }
+        let py = vins.py();
+        let push_str = |s: &Bound<'_, PyString>,
+                        bytes: &mut Vec<u8>,
+                        offsets: &mut Vec<usize>,
+                        py_vins: &mut Vec<Option<Py<PyString>>>|
+         -> PyResult<()> {
+            let text = s.to_str()?;
+            bytes.extend_from_slice(text.as_bytes());
+            offsets.push(bytes.len());
+            if keep_py {
+                // Clean printable non-lowercase ASCII passes `sanitize_into` unchanged.
+                let clean = text
+                    .bytes()
+                    .all(|b| b > 0x20 && b < 0x7F && !b.is_ascii_lowercase());
+                py_vins.push(clean.then(|| s.clone().unbind()));
+            }
+            Ok(())
+        };
+        if let Ok(list) = vins.cast::<PyList>() {
+            let n = list.len();
+            let mut bytes = Vec::with_capacity(n * 18);
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            let mut py_vins = if keep_py {
+                Vec::with_capacity(n)
+            } else {
+                Vec::new()
+            };
+            let list_ptr = list.as_ptr();
+            for i in 0..n {
+                // SAFETY: `i < n` and `list` is a live `PyList` under the GIL;
+                // `PyList_GetItem` returns a borrowed reference without refcount traffic.
+                let ptr = unsafe { ffi::PyList_GetItem(list_ptr, i as isize) };
+                let item = unsafe { pyo3::Borrowed::from_ptr(py, ptr) };
+                let s = item.cast::<PyString>()?;
+                push_str(&s.to_owned(), &mut bytes, &mut offsets, &mut py_vins)?;
+            }
+            return Ok(Self {
+                bytes,
+                offsets,
+                py_vins,
+            });
+        }
+        if let Ok(tuple) = vins.cast::<PyTuple>() {
+            let n = tuple.len();
+            let mut bytes = Vec::with_capacity(n * 18);
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0);
+            let mut py_vins = if keep_py {
+                Vec::with_capacity(n)
+            } else {
+                Vec::new()
+            };
+            let tuple_ptr = tuple.as_ptr();
+            for i in 0..n {
+                // SAFETY: `i < n` and `tuple` is a live `PyTuple` under the GIL.
+                let ptr = unsafe { ffi::PyTuple_GetItem(tuple_ptr, i as isize) };
+                let item = unsafe { pyo3::Borrowed::from_ptr(py, ptr) };
+                let s = item.cast::<PyString>()?;
+                push_str(&s.to_owned(), &mut bytes, &mut offsets, &mut py_vins)?;
+            }
+            return Ok(Self {
+                bytes,
+                offsets,
+                py_vins,
+            });
+        }
+        let iter = vins.try_iter()?;
+        let hint = vins.len().unwrap_or(0);
+        let mut bytes = Vec::with_capacity(hint * 18);
+        let mut offsets = Vec::with_capacity(hint + 1);
+        offsets.push(0);
+        let mut py_vins = if keep_py {
+            Vec::with_capacity(hint)
+        } else {
+            Vec::new()
+        };
+        for item in iter {
+            let item = item?;
+            let s = item.cast::<PyString>()?;
+            push_str(s, &mut bytes, &mut offsets, &mut py_vins)?;
+        }
+        Ok(Self {
+            bytes,
+            offsets,
+            py_vins,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn slices(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(self.len());
+        for pair in self.offsets.windows(2) {
+            // SAFETY: every slice pushed into `self.bytes` was valid UTF-8.
+            out.push(unsafe { std::str::from_utf8_unchecked(&self.bytes[pair[0]..pair[1]]) });
+        }
+        out
+    }
+
+    #[inline]
+    fn py_vin(&self, index: usize) -> Option<&Py<PyString>> {
+        self.py_vins.get(index).and_then(Option::as_ref)
+    }
+}
+
 /// The optional per-VIN caller years for a batch, validated against the VIN
 /// count. vPIC's batch API carries one optional model year per VIN line, so the
 /// binding takes a parallel list; a silent zip-truncation would misattribute
 /// years, hence the hard length check.
-fn check_years(vins: &[String], years: &Option<Vec<Option<i32>>>) -> PyResult<()> {
+fn check_years(vin_count: usize, years: &Option<Vec<Option<i32>>>) -> PyResult<()> {
     if let Some(ys) = years {
-        if ys.len() != vins.len() {
+        if ys.len() != vin_count {
             return Err(PyValueError::new_err(format!(
                 "years has {} entries but vins has {}; pass one entry (int or None) per VIN",
                 ys.len(),
-                vins.len()
+                vin_count
             )));
         }
     }
@@ -539,18 +967,22 @@ fn decode<'py>(
     now: Option<Bound<'py, PyDateTime>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (now_micros, _) = decode_clock(now.as_ref())?;
+    let keys = BatchKeys::new(py)?;
     if full {
-        result_to_dict(
+        Ok(result_to_dict(
             py,
+            &keys,
             &ultravin::decode_at(vin, year, now_micros),
             &mut Memo::default(),
-        )
+            None,
+        )?
+        .0)
     } else {
         let flat = FlatText::new(
             ultravin::Db::embedded(),
             &ultravin::decode_at(vin, year, now_micros),
         );
-        flat_to_dict(py, &flat, &mut Memo::default())
+        Ok(flat_to_dict(py, &keys, &flat, &mut Memo::default(), None)?.0)
     }
 }
 
@@ -563,210 +995,337 @@ fn decode<'py>(
 #[pyo3(signature = (vins, *, years = None, full = false, now = None))]
 fn decode_batch<'py>(
     py: Python<'py>,
-    vins: Vec<String>,
+    vins: &Bound<'py, PyAny>,
     years: Option<Vec<Option<i32>>>,
     full: bool,
     now: Option<Bound<'py, PyDateTime>>,
-) -> PyResult<Vec<Bound<'py, PyDict>>> {
-    check_years(&vins, &years)?;
+) -> PyResult<Bound<'py, PyList>> {
+    let py_vins = PyVins::extract(vins, true)?;
+    let n = py_vins.len();
+    check_years(n, &years)?;
     let (now_micros, _) = decode_clock(now.as_ref())?;
     let years = years.as_deref();
+    if n == 0 {
+        return ffi_new_list(py, 0);
+    }
+    let slices = py_vins.slices();
     // A singleton has no work to distribute. Use the existing single decoder
     // while retaining batch validation, the released GIL and the list shape.
-    if let [vin] = vins.as_slice() {
+    if let [vin] = slices.as_slice() {
         let year = years.and_then(|years| years.first()).copied().flatten();
+        let vin_obj = py_vins.py_vin(0);
+        let keys = BatchKeys::new(py)?;
         let result = if full {
             let result = py.detach(|| ultravin::decode_at(vin, year, now_micros));
-            result_to_dict(py, &result, &mut Memo::default())?
+            result_to_dict(py, &keys, &result, &mut Memo::default(), vin_obj)?.0
         } else {
             let db = ultravin::Db::embedded();
             let result =
                 py.detach(|| FlatText::new(db, &ultravin::decode_at(vin, year, now_micros)));
-            flat_to_dict(py, &result, &mut Memo::default())?
+            flat_to_dict(py, &keys, &result, &mut Memo::default(), vin_obj)?.0
         };
-        return Ok(vec![result]);
+        let list = ffi_new_list(py, 1)?;
+        ffi_list_set_steal(py, list.as_ptr(), 0, result.into_any())?;
+        return Ok(list);
     }
-    // The stream decodes with the GIL released and hands over each batch
-    // here (flat results already flattened on the workers); taking the GIL
-    // per batch to build its dicts lets the workers decode the next ones
-    // meanwhile, and keeps only a bounded number of native results alive
-    // beside the growing list. A row whose result id an earlier row of the
-    // call had differs from it only in `vin` (`NativeBatch::result_ids`), so
-    // its dict is an independent copy of that row's; a flat row repeating an
-    // id earlier in its batch is not even flattened.
     let db = ultravin::Db::embedded();
-    let mut dicts = Dicts::new(vins.len());
-    let decoded = py.detach(|| {
-        if full {
-            db.decode_batch_stream_at(&vins, years, now_micros, |batch| {
+    let out_list = ffi_new_list(py, n)?.unbind();
+    let owned_keys = OwnedBatchKeys::new(py)?;
+    if full {
+        let mut dicts = Dicts::<FullTemplate>::new(out_list, owned_keys);
+        let decoded = py.detach(|| {
+            db.decode_batch_stream_strs_at(&slices, years, now_micros, |batch| {
                 let ids = batch.result_ids().iter().map(|&id| Some(id));
                 let ids = ids.chain(std::iter::repeat(None));
                 let rows = batch.input_indices().zip(ids).zip(batch.iter());
                 let rows = rows.map(|((index, id), result)| (index, id, result));
                 dicts.build(
                     rows,
+                    &py_vins,
                     |r| &r.vin,
-                    |py, r, memo| result_to_dict(py, r, memo),
+                    |py, keys, r, memo, vin_obj| {
+                        let (dict, error_codes, elem_refs) =
+                            result_to_dict(py, keys, r, memo, vin_obj)?;
+                        let template = FullTemplate {
+                            header: dict.clone().unbind(),
+                            elements: elem_refs.into_boxed_slice(),
+                            codes_is_zero: r.error_codes == [0],
+                            error_codes: error_codes.unbind(),
+                        };
+                        Ok((dict, template))
+                    },
                     copy_full,
-                )
+                );
             })
-        } else {
-            let flatten = |result: &DecodeResult<'static>, repeat: bool| {
-                if repeat {
-                    Err(result.vin.clone())
+        });
+        decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        dicts.finish(py)
+    } else {
+        let mut dicts = Dicts::<FlatTemplate>::new(out_list, owned_keys);
+        let flatten = |index: usize, result: &DecodeResult<'static>, repeat: bool| {
+            if repeat {
+                if py_vins.py_vin(index).is_some() {
+                    FlatRow::RepeatClean
                 } else {
-                    Ok(FlatText::new(db, result))
+                    FlatRow::RepeatVin(result.vin.clone())
                 }
-            };
-            db.decode_batch_map_ids_at(&vins, years, now_micros, flatten, |rows| {
-                dicts.build(rows.into_iter(), flat_vin, flat_row_to_dict, copy_flat)
-            })
+            } else {
+                FlatRow::Full(FlatText::new(db, result))
+            }
+        };
+        fn to_flat_dict<'py>(
+            py: Python<'py>,
+            keys: &BatchKeys<'py>,
+            row: &FlatRow,
+            memo: &mut Memo,
+            vin_obj: Option<&Py<PyString>>,
+        ) -> PyResult<(Bound<'py, PyDict>, FlatTemplate)> {
+            match row {
+                FlatRow::Full(flat) => {
+                    let (dict, error_codes, attrs, lists) =
+                        flat_to_dict(py, keys, flat, memo, vin_obj)?;
+                    let template = FlatTemplate {
+                        header: dict.clone().unbind(),
+                        attributes: attrs.unbind(),
+                        lists: lists.into_boxed_slice(),
+                        codes_is_zero: flat.error_codes == [0],
+                        error_codes: error_codes.unbind(),
+                    };
+                    Ok((dict, template))
+                }
+                FlatRow::RepeatClean | FlatRow::RepeatVin(_) => Err(PyRuntimeError::new_err(
+                    "a repeated flat row arrived before its result",
+                )),
+            }
         }
-    });
-    decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    dicts.finish(py)
+        // Moderate flat batches decode completely in one GIL-released parallel
+        // pass, then build all Python dicts in one uninterrupted GIL loop so
+        // workers never lock-step with per-64-row GIL acquisitions.
+        const FLAT_COLLECT_MAX_ROWS: usize = 65_536;
+        if n <= FLAT_COLLECT_MAX_ROWS {
+            let mut batches = Vec::with_capacity(n.div_ceil(64));
+            let decoded = py.detach(|| {
+                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
+                    batches.push(rows);
+                })
+            });
+            decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            for rows in batches {
+                dicts.build_with_py(
+                    py,
+                    rows.into_iter(),
+                    &py_vins,
+                    flat_vin,
+                    to_flat_dict,
+                    copy_flat,
+                );
+            }
+            dicts.finish(py)
+        } else {
+            let decoded = py.detach(|| {
+                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
+                    dicts.build(
+                        rows.into_iter(),
+                        &py_vins,
+                        flat_vin,
+                        to_flat_dict,
+                        copy_flat,
+                    );
+                })
+            });
+            decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            dicts.finish(py)
+        }
+    }
 }
 
-/// A flat row of a batch call: its result, or only its `vin` when an earlier
-/// row of its batch had the same result id.
-type FlatRow = Result<FlatText, String>;
+/// A flat row of a batch call: its result, or a repeat marker when an earlier
+/// row of its batch had the same result id (avoiding per-row `String` clones
+/// whenever the caller's Python VIN object is already clean).
+enum FlatRow {
+    Full(FlatText),
+    RepeatClean,
+    RepeatVin(String),
+}
 
 fn flat_vin(row: &FlatRow) -> &str {
     match row {
-        Ok(flat) => flat.text(&flat.vin),
-        Err(vin) => vin,
+        FlatRow::Full(flat) => flat.text(&flat.vin),
+        FlatRow::RepeatVin(vin) => vin,
+        FlatRow::RepeatClean => "",
     }
 }
 
-fn flat_row_to_dict<'py>(
+struct FlatTemplate {
+    header: Py<PyDict>,
+    attributes: Py<PyDict>,
+    /// Multi-valued `(key, list)` entries of `attributes`; usually empty.
+    lists: Box<[(Py<PyString>, Py<PyList>)]>,
+    codes_is_zero: bool,
+    error_codes: Py<PyList>,
+}
+
+struct FullTemplate {
+    header: Py<PyDict>,
+    elements: Box<[Py<PyDict>]>,
+    codes_is_zero: bool,
+    error_codes: Py<PyList>,
+}
+
+/// An independent copy of a flat dict with another `vin`: its attributes dict
+/// and any multi-valued lists are copied directly via cached references without
+/// scanning the dict.
+fn copy_flat<'py>(
     py: Python<'py>,
-    row: &FlatRow,
-    memo: &mut Memo,
+    keys: &BatchKeys<'py>,
+    tpl: &FlatTemplate,
+    vin_obj: *mut ffi::PyObject,
 ) -> PyResult<Bound<'py, PyDict>> {
-    match row {
-        Ok(flat) => flat_to_dict(py, flat, memo),
-        Err(_) => Err(PyRuntimeError::new_err(
-            "a repeated flat row arrived before its result",
-        )),
+    let copy = ffi_copy_dict(py, tpl.header.as_ptr())?;
+    ffi_set_item(py, copy.as_ptr(), keys.vin, vin_obj)?;
+    let codes = copy_error_codes(py, keys, tpl.codes_is_zero, tpl.error_codes.as_ptr())?;
+    ffi_set_item(py, copy.as_ptr(), keys.error_codes, codes.as_ptr())?;
+    let attrs = ffi_copy_dict(py, tpl.attributes.as_ptr())?;
+    for (name, list) in &tpl.lists {
+        let list_copy = ffi_copy_list(py, list.as_ptr())?;
+        ffi_set_item(py, attrs.as_ptr(), name.as_ptr(), list_copy.as_ptr())?;
     }
-}
-
-fn get<'py>(dict: &Bound<'py, PyDict>, key: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
-    dict.get_item(key)?
-        .ok_or_else(|| PyRuntimeError::new_err(format!("a result dict lost its {key} key")))
-}
-
-/// A new list of the items of `list`.
-fn copy_list<'py>(list: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
-    let list = list.cast::<PyList>()?;
-    Ok(list.get_slice(0, list.len()))
-}
-
-/// A copy of a result dict with `vin` replaced and `error_codes` copied;
-/// every other header value is immutable.
-fn copy_header<'py>(dict: &Bound<'py, PyDict>, vin: &str) -> PyResult<Bound<'py, PyDict>> {
-    let py = dict.py();
-    let copy = dict.copy()?;
-    copy.set_item(intern!(py, "vin"), vin)?;
-    let codes = get(dict, intern!(py, "error_codes"))?;
-    copy.set_item(intern!(py, "error_codes"), copy_list(&codes)?)?;
-    Ok(copy)
-}
-
-/// An independent copy of a flat dict with another `vin`: its attributes
-/// dict and their lists are copied too.
-fn copy_flat<'py>(dict: &Bound<'py, PyDict>, vin: &str) -> PyResult<Bound<'py, PyDict>> {
-    let py = dict.py();
-    let copy = copy_header(dict, vin)?;
-    let attributes = get(dict, intern!(py, "attributes"))?;
-    let attributes = attributes.cast::<PyDict>()?;
-    let attributes_copy = attributes.copy()?;
-    for (name, value) in attributes {
-        if value.is_instance_of::<PyList>() {
-            attributes_copy.set_item(name, copy_list(&value)?)?;
-        }
-    }
-    copy.set_item(intern!(py, "attributes"), attributes_copy)?;
+    ffi_set_item(py, copy.as_ptr(), keys.attributes, attrs.as_ptr())?;
     Ok(copy)
 }
 
 /// An independent copy of a full dict with another `vin`: its element list
-/// and each element dict are copied too; their values are immutable.
-fn copy_full<'py>(dict: &Bound<'py, PyDict>, vin: &str) -> PyResult<Bound<'py, PyDict>> {
-    let py = dict.py();
-    let copy = copy_header(dict, vin)?;
-    let elements = get(dict, intern!(py, "elements"))?;
-    let copies = elements
-        .cast::<PyList>()?
-        .iter()
-        .map(|element| element.cast::<PyDict>()?.copy())
-        .collect::<PyResult<Vec<_>>>()?;
-    copy.set_item(intern!(py, "elements"), PyList::new(py, copies)?)?;
+/// and each element dict are copied directly into a pre-sized `PyList` with
+/// zero intermediate `Vec` or redundant refcount traffic.
+fn copy_full<'py>(
+    py: Python<'py>,
+    keys: &BatchKeys<'py>,
+    tpl: &FullTemplate,
+    vin_obj: *mut ffi::PyObject,
+) -> PyResult<Bound<'py, PyDict>> {
+    let copy = ffi_copy_dict(py, tpl.header.as_ptr())?;
+    ffi_set_item(py, copy.as_ptr(), keys.vin, vin_obj)?;
+    let codes = copy_error_codes(py, keys, tpl.codes_is_zero, tpl.error_codes.as_ptr())?;
+    ffi_set_item(py, copy.as_ptr(), keys.error_codes, codes.as_ptr())?;
+    let elems = ffi_new_list(py, tpl.elements.len())?;
+    for (i, elem) in tpl.elements.iter().enumerate() {
+        let ec = ffi_copy_dict(py, elem.as_ptr())?;
+        ffi_list_set_steal(py, elems.as_ptr(), i, ec.into_any())?;
+    }
+    ffi_set_item(py, copy.as_ptr(), keys.elements, elems.as_ptr())?;
     Ok(copy)
 }
 
-/// A batch call's dicts, placed by input index as batches arrive.
-struct Dicts {
-    out: Vec<Option<Py<PyDict>>>,
-    /// The input index of the first dict built for each result id: at most
-    /// one entry per row, beside dicts of kilobytes each.
-    first: std::collections::HashMap<u64, usize>,
+/// A batch call's dicts, written directly into the final `PyList` by input index.
+struct Dicts<T> {
+    out: Py<PyList>,
+    keys: OwnedBatchKeys,
+    /// The template of the first dict built for each result id.
+    templates: FxMap<u64, T>,
     /// The first conversion error; no dicts are built after it.
     failed: Option<PyErr>,
     memo: Memo,
 }
 
-impl Dicts {
-    fn new(rows: usize) -> Self {
+impl<T> Dicts<T> {
+    fn new(out: Py<PyList>, keys: OwnedBatchKeys) -> Self {
         Self {
-            out: (0..rows).map(|_| None).collect(),
-            first: std::collections::HashMap::new(),
+            out,
+            keys,
+            templates: FxMap::default(),
             failed: None,
             memo: Memo::new(),
         }
     }
 
     /// Build one batch's dicts, taking the GIL once: each `(index, id, row)`
-    /// is a `copy` of the dict of an earlier row with its id, with the row's
-    /// `vin`, or else built by `to_dict`. No dict is visible to Python code
-    /// before the call returns, so the earlier one is as it was built.
+    /// is copied from an earlier template with its id, with the row's `vin`,
+    /// or else built by `to_dict`.
     fn build<R>(
         &mut self,
         rows: impl Iterator<Item = (usize, Option<u64>, R)>,
+        py_vins: &PyVins,
         vin: impl Fn(&R) -> &str,
-        to_dict: impl for<'py> Fn(Python<'py>, &R, &mut Memo) -> PyResult<Bound<'py, PyDict>>,
-        copy: impl for<'py> Fn(&Bound<'py, PyDict>, &str) -> PyResult<Bound<'py, PyDict>>,
+        to_dict: impl for<'py> Fn(
+            Python<'py>,
+            &BatchKeys<'py>,
+            &R,
+            &mut Memo,
+            Option<&Py<PyString>>,
+        ) -> PyResult<(Bound<'py, PyDict>, T)>,
+        copy: impl for<'py> Fn(
+            Python<'py>,
+            &BatchKeys<'py>,
+            &T,
+            *mut ffi::PyObject,
+        ) -> PyResult<Bound<'py, PyDict>>,
     ) {
         if self.failed.is_some() {
             return;
         }
-        Python::attach(|py| {
-            for (index, id, row) in rows {
-                let first = id.and_then(|id| self.first.get(&id).copied());
-                let dict = match first.and_then(|first| self.out[first].as_ref()) {
-                    Some(first) => copy(first.bind(py), vin(&row)),
-                    None => to_dict(py, &row, &mut self.memo),
-                };
-                match dict {
-                    Ok(dict) => self.out[index] = Some(dict.unbind()),
-                    Err(error) => return self.failed = Some(error),
-                }
-                if let (Some(id), None) = (id, first) {
-                    self.first.insert(id, index);
-                }
-            }
-        });
+        Python::attach(|py| self.build_with_py(py, rows, py_vins, vin, to_dict, copy));
     }
 
-    fn finish(self, py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    fn build_with_py<'py, R>(
+        &mut self,
+        py: Python<'py>,
+        rows: impl Iterator<Item = (usize, Option<u64>, R)>,
+        py_vins: &PyVins,
+        vin: impl Fn(&R) -> &str,
+        to_dict: impl for<'a> Fn(
+            Python<'a>,
+            &BatchKeys<'a>,
+            &R,
+            &mut Memo,
+            Option<&Py<PyString>>,
+        ) -> PyResult<(Bound<'a, PyDict>, T)>,
+        copy: impl for<'a> Fn(
+            Python<'a>,
+            &BatchKeys<'a>,
+            &T,
+            *mut ffi::PyObject,
+        ) -> PyResult<Bound<'a, PyDict>>,
+    ) {
+        if self.failed.is_some() {
+            return;
+        }
+        let keys = self.keys.borrow(py);
+        let out_ptr = self.out.as_ptr();
+        for (index, id, row) in rows {
+            let vin_obj = py_vins.py_vin(index);
+            let built = if let Some(tpl) = id.and_then(|id| self.templates.get(&id)) {
+                let owned_vin;
+                let vin_ptr = match vin_obj {
+                    Some(v) => v.as_ptr(),
+                    None => {
+                        owned_vin = PyString::new(py, vin(&row));
+                        owned_vin.as_ptr()
+                    }
+                };
+                copy(py, &keys, tpl, vin_ptr).map(|dict| (dict, None))
+            } else {
+                to_dict(py, &keys, &row, &mut self.memo, vin_obj)
+                    .map(|(dict, tpl)| (dict, id.map(|id| (id, tpl))))
+            };
+            match built {
+                Ok((dict, new_tpl)) => {
+                    if let Err(error) = ffi_list_set_steal(py, out_ptr, index, dict.into_any()) {
+                        return self.failed = Some(error);
+                    }
+                    if let Some((id, tpl)) = new_tpl {
+                        self.templates.insert(id, tpl);
+                    }
+                }
+                Err(error) => return self.failed = Some(error),
+            }
+        }
+    }
+
+    fn finish(self, py: Python<'_>) -> PyResult<Bound<'_, PyList>> {
         if let Some(error) = self.failed {
             return Err(error);
         }
-        Ok(self
-            .out
-            .into_iter()
-            .map(|dict| dict.expect("every input is decoded").into_bound(py))
-            .collect())
+        Ok(self.out.into_bound(py))
     }
 }
 
@@ -828,6 +1387,106 @@ fn elements(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     Ok(out)
 }
 
+/// One `{id, name}` dict per row of a vPIC lookup table, by id, with the name
+/// as the table spells it.
+#[pyfunction]
+fn lookup<'py>(py: Python<'py>, table: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let rows = db
+        .lookup_table(table)
+        .ok_or_else(|| PyValueError::new_err(format!("{table:?} is not a vPIC lookup table")))?;
+    rows.iter()
+        .map(|row| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "id"), row.id.to_native())?;
+            d.set_item(intern!(py, "name"), db.s(row.name.to_native()))?;
+            Ok(d)
+        })
+        .collect()
+}
+
+/// One `{id, name, make_ids, vehicle_type_ids}` dict per row of vPIC's
+/// `model` table, by id.
+#[pyfunction]
+fn models(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let records = py.detach(|| db.models());
+    records
+        .into_iter()
+        .map(|m| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "id"), m.id)?;
+            d.set_item(intern!(py, "name"), m.name)?;
+            d.set_item(intern!(py, "make_ids"), m.make_ids)?;
+            d.set_item(intern!(py, "vehicle_type_ids"), m.vehicle_type_ids)?;
+            Ok(d)
+        })
+        .collect()
+}
+
+/// One dict per WMI row, sorted by WMI, published or not; `ValueError` names
+/// the first row vPIC holds wrong.
+#[pyfunction]
+fn wmis(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let records = py
+        .detach(|| db.wmi_records())
+        .map_err(PyValueError::new_err)?;
+    records
+        .into_iter()
+        .map(|w| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "wmi"), w.wmi)?;
+            d.set_item(intern!(py, "manufacturer_id"), w.manufacturer_id)?;
+            d.set_item(intern!(py, "manufacturer"), w.manufacturer)?;
+            d.set_item(intern!(py, "vehicle_type_id"), w.vehicle_type_id)?;
+            d.set_item(intern!(py, "vehicle_type"), w.vehicle_type)?;
+            d.set_item(
+                intern!(py, "truck_type"),
+                w.truck_type.map(ultravin::db::TruckType::as_str),
+            )?;
+            d.set_item(intern!(py, "filed_years"), w.filed_years)?;
+            Ok(d)
+        })
+        .collect()
+}
+
+/// Construct a Python `str` from a pre-classified [`ultravin::JsonEncoding`],
+/// using CPython's fast ASCII / Latin-1 decoders whenever the batch allows it.
+fn json_encoding_to_py_str<'py>(
+    py: Python<'py>,
+    encoded: ultravin::JsonEncoding,
+) -> PyResult<Bound<'py, PyString>> {
+    match encoded {
+        ultravin::JsonEncoding::Ascii(text) => {
+            let len = ffi::Py_ssize_t::try_from(text.len())
+                .map_err(|_| PyValueError::new_err("JSON output exceeds platform string size"))?;
+            // SAFETY: `text` contains only ASCII bytes (`< 0x80`).
+            let ptr =
+                unsafe { ffi::PyUnicode_DecodeASCII(text.as_ptr().cast(), len, std::ptr::null()) };
+            if ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: `ptr` is a newly allocated owned `PyUnicodeObject`.
+            Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyString>() })
+        }
+        ultravin::JsonEncoding::Latin1(bytes) => {
+            let len = ffi::Py_ssize_t::try_from(bytes.len())
+                .map_err(|_| PyValueError::new_err("JSON output exceeds platform string size"))?;
+            // SAFETY: `bytes` are ISO-8859-1 code points.
+            let ptr = unsafe {
+                ffi::PyUnicode_DecodeLatin1(bytes.as_ptr().cast(), len, std::ptr::null())
+            };
+            if ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: `ptr` is a newly allocated owned `PyUnicodeObject`.
+            Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyString>() })
+        }
+        ultravin::JsonEncoding::Utf8(text) => Ok(PyString::new(py, &text)),
+    }
+}
+
 /// Decode a batch of VINs to a single JSON array string.
 ///
 /// Decode *and* JSON serialization run in parallel with the GIL released; the
@@ -836,47 +1495,57 @@ fn elements(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
 /// `decode_batch`, which must build a ~15-key dict per element under the GIL.
 #[pyfunction]
 #[pyo3(signature = (vins, *, years = None, full = false, now = None))]
-fn decode_batch_json(
-    py: Python<'_>,
-    vins: Vec<String>,
+fn decode_batch_json<'py>(
+    py: Python<'py>,
+    vins: &Bound<'py, PyAny>,
     years: Option<Vec<Option<i32>>>,
     full: bool,
-    now: Option<Bound<'_, PyDateTime>>,
-) -> PyResult<String> {
-    check_years(&vins, &years)?;
+    now: Option<Bound<'py, PyDateTime>>,
+) -> PyResult<Bound<'py, PyString>> {
+    let py_vins = PyVins::extract(vins, false)?;
+    check_years(py_vins.len(), &years)?;
     let (now_micros, _) = decode_clock(now.as_ref())?;
-    Ok(py.detach(|| {
+    let slices = py_vins.slices();
+    let encoded = py.detach(|| {
         let years = years.as_deref();
-        if let [vin] = vins.as_slice() {
+        if let [vin] = slices.as_slice() {
             let year = years.and_then(|years| years.first()).copied().flatten();
             let json = if full {
                 ultravin::decode_json_at(vin, year, now_micros)
             } else {
                 ultravin::decode_json_flat_at(vin, year, now_micros)
             };
-            return format!("[{json}]");
+            return ultravin::JsonEncoding::Utf8(format!("[{json}]"));
         }
-        if full {
-            ultravin::decode_batch_json_at(&vins, years, now_micros)
-        } else {
-            ultravin::decode_batch_json_flat_at(&vins, years, now_micros)
-        }
-    }))
+        ultravin::Db::embedded().batch_json_for_python_at(&slices, years, now_micros, full, false)
+    });
+    json_encoding_to_py_str(py, encoded)
 }
 
 /// Internal CLI path: decode and frame one compact JSON object per line.
 #[pyfunction]
 #[pyo3(signature = (vins, *, years = None, full = false, now = None))]
-fn _decode_batch_jsonl(
-    py: Python<'_>,
-    vins: Vec<String>,
+fn _decode_batch_jsonl<'py>(
+    py: Python<'py>,
+    vins: &Bound<'py, PyAny>,
     years: Option<Vec<Option<i32>>>,
     full: bool,
-    now: Option<Bound<'_, PyDateTime>>,
-) -> PyResult<String> {
-    check_years(&vins, &years)?;
+    now: Option<Bound<'py, PyDateTime>>,
+) -> PyResult<Bound<'py, PyString>> {
+    let py_vins = PyVins::extract(vins, false)?;
+    check_years(py_vins.len(), &years)?;
     let (now_micros, _) = decode_clock(now.as_ref())?;
-    Ok(py.detach(|| ultravin::decode_batch_jsonl_at(&vins, years.as_deref(), now_micros, full)))
+    let slices = py_vins.slices();
+    let encoded = py.detach(|| {
+        ultravin::Db::embedded().batch_json_for_python_at(
+            &slices,
+            years.as_deref(),
+            now_micros,
+            full,
+            true,
+        )
+    });
+    json_encoding_to_py_str(py, encoded)
 }
 
 /// Upper bound on a single `generate` request. A larger `n` is almost certainly a
@@ -897,22 +1566,31 @@ const GENERATE_MAX: usize = 10_000_000;
 /// publication dates it ends up compared against are calendar days anyway.
 fn clock_from(now: &Bound<'_, PyDateTime>) -> PyResult<(i64, i32)> {
     let py = now.py();
-    // `timestamp()` is already UTC epoch seconds for an aware datetime, whatever
-    // zone it is spelled in, so only a naive one needs to be told what it meant.
-    let secs: f64 = if now.getattr(intern!(py, "tzinfo"))?.is_none() {
-        let utc = py
-            .import(intern!(py, "datetime"))?
-            .getattr(intern!(py, "timezone"))?
-            .getattr(intern!(py, "utc"))?;
+    let datetime = py.import(intern!(py, "datetime"))?;
+    let utc = datetime
+        .getattr(intern!(py, "timezone"))?
+        .getattr(intern!(py, "utc"))?;
+    // Python defines a datetime as naive whenever `utcoffset()` is `None`,
+    // covering both `tzinfo is None` and custom `tzinfo` subclasses.
+    let aware = if now.call_method0(intern!(py, "utcoffset"))?.is_none() {
         let kwargs = PyDict::new(py);
         kwargs.set_item(intern!(py, "tzinfo"), &utc)?;
         now.call_method(intern!(py, "replace"), (), Some(&kwargs))?
-            .call_method0(intern!(py, "timestamp"))?
-            .extract()?
     } else {
-        now.call_method0(intern!(py, "timestamp"))?.extract()?
+        now.as_any().clone()
     };
-    let micros = (secs.floor() as i64).saturating_mul(1_000_000);
+    let epoch = datetime
+        .getattr(intern!(py, "datetime"))?
+        .call1((1970, 1, 1, 0, 0, 0, 0, &utc))?;
+    let delta = aware.sub(&epoch)?;
+    let days: i64 = delta.getattr(intern!(py, "days"))?.extract()?;
+    let seconds: i64 = delta.getattr(intern!(py, "seconds"))?.extract()?;
+    // `timedelta` normalizes `seconds` to `0..86400` and `microseconds` to
+    // `0..1_000_000`, giving exact floor(UTC seconds) without `f64` rounding.
+    let micros = days
+        .saturating_mul(86_400)
+        .saturating_add(seconds)
+        .saturating_mul(1_000_000);
     Ok((micros, ultravin::current_year_at(micros)))
 }
 
@@ -1144,8 +1822,13 @@ fn type_name(obj: &Bound<'_, PyAny>) -> String {
 /// finds nothing to release and cannot double-free the stream we now own.
 fn stream_from_capsule(capsule: &Bound<'_, PyCapsule>) -> PyResult<FFI_ArrowArrayStream> {
     let ptr = capsule.pointer_checked(Some(STREAM_CAPSULE))?.as_ptr() as *mut FFI_ArrowArrayStream;
+    if !ptr.is_aligned() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow stream: misaligned capsule pointer",
+        ));
+    }
     // SAFETY: the capsule is named `arrow_array_stream`, which by protocol means
-    // it holds exactly one initialized `FFI_ArrowArrayStream` for us to take.
+    // it holds one aligned, initialized `FFI_ArrowArrayStream` for us to take.
     Ok(unsafe { std::ptr::replace(ptr, FFI_ArrowArrayStream::empty()) })
 }
 
@@ -1161,16 +1844,27 @@ fn batch_from_capsules(
     let schema_ptr =
         schema_cap.pointer_checked(Some(SCHEMA_CAPSULE))?.as_ptr() as *mut FFI_ArrowSchema;
     let array_ptr = array_cap.pointer_checked(Some(ARRAY_CAPSULE))?.as_ptr() as *mut FFI_ArrowArray;
-    // SAFETY: both capsules are protocol-named, so each holds one initialized
-    // struct; both are moved out so the capsules' destructors release nothing.
+    if !schema_ptr.is_aligned() || !array_ptr.is_aligned() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow array: misaligned capsule pointer",
+        ));
+    }
+    // SAFETY: both capsules are protocol-named and aligned, so each holds one
+    // initialized struct; both are moved out so the capsules' destructors
+    // release nothing.
     let (schema, array) = unsafe {
         (
             std::ptr::replace(schema_ptr, FFI_ArrowSchema::empty()),
             std::ptr::replace(array_ptr, FFI_ArrowArray::empty()),
         )
     };
-    // SAFETY: `array` and `schema` were produced together by one exporter, which
-    // is exactly the pairing `from_ffi` requires.
+    if schema.release.is_none() || array.is_released() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow array: already released",
+        ));
+    }
+    // SAFETY: `array` and `schema` are live and were produced together by one
+    // exporter, which is exactly the pairing `from_ffi` requires.
     let data = unsafe { from_ffi(array, &schema) }
         .map_err(|e| PyValueError::new_err(format!("importing an Arrow array: {e}")))?;
     column_batch(make_array(data))
@@ -1219,34 +1913,43 @@ struct BareStream {
     stream: FFI_ArrowArrayStream,
     data_type: DataType,
     schema: SchemaRef,
+    done: bool,
+}
+
+fn stream_last_error(stream: &mut FFI_ArrowArrayStream, code: i32) -> String {
+    // SAFETY: after a failed call, `get_last_error` returns null or a message
+    // that lives until the next call on this stream.
+    stream
+        .get_last_error
+        .map(|last| unsafe { last(stream) })
+        .filter(|p| !p.is_null())
+        .map(|p| {
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| format!("error code {code}"))
 }
 
 impl Iterator for BareStream {
     type Item = Result<RecordBatch, ArrowRsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let mut array = FFI_ArrowArray::empty();
         // SAFETY: a live stream's `get_next` fills `array` or reports an error.
         let code = unsafe { self.stream.get_next?(&mut self.stream, &mut array) };
         if code != 0 {
-            // SAFETY: after a failed call, `get_last_error` returns null or a
-            // message that lives until the next call on this stream.
-            let message = self
-                .stream
-                .get_last_error
-                .map(|last| unsafe { last(&mut self.stream) })
-                .filter(|p| !p.is_null())
-                .map(|p| {
-                    unsafe { std::ffi::CStr::from_ptr(p) }
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|| format!("error code {code}"));
+            self.done = true;
+            let message = stream_last_error(&mut self.stream, code);
             return Some(Err(ArrowRsError::CDataInterface(format!(
                 "reading an Arrow stream: {message}"
             ))));
         }
         if array.is_released() {
+            self.done = true;
             return None;
         }
         // SAFETY: every array in the stream has the stream schema's data type.
@@ -1273,11 +1976,18 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
             .filter(|_| stream.release.is_some())
             .ok_or_else(|| PyValueError::new_err("importing an Arrow stream: already released"))?;
         let mut schema = FFI_ArrowSchema::empty();
-        // SAFETY: a live stream's `get_schema` fills `schema`; the protocol lets
-        // it be called again, so the struct reader below can still ask.
-        if unsafe { get_schema(&mut stream, &mut schema) } != 0 {
+        // SAFETY: a live stream's `get_schema` fills `schema` or returns a
+        // non-zero error code.
+        let code = unsafe { get_schema(&mut stream, &mut schema) };
+        if code != 0 {
+            let message = stream_last_error(&mut stream, code);
+            return Err(PyValueError::new_err(format!(
+                "importing an Arrow stream: {message}"
+            )));
+        }
+        if schema.release.is_none() {
             return Err(PyValueError::new_err(
-                "importing an Arrow stream: no schema",
+                "importing an Arrow stream: empty schema",
             ));
         }
         let field = Field::try_from(&schema)
@@ -1291,6 +2001,7 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
             stream,
             data_type,
             schema,
+            done: false,
         }));
     }
     let capsules = source.call_method0(intern!(source.py(), "__arrow_c_array__"))?;
@@ -1314,16 +2025,35 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
 ///
 /// `AssertUnwindSafe` is the honest label: a panic can leave the reader
 /// half-advanced, which is why this reports an error rather than resuming.
-fn caught<F>(step: F) -> Option<Result<RecordBatch, ArrowRsError>>
+fn caught<F>(poisoned: &mut bool, step: F) -> Option<Result<RecordBatch, ArrowRsError>>
 where
     F: FnOnce() -> Option<Result<RecordBatch, ArrowRsError>>,
 {
+    if *poisoned {
+        return Some(Err(ArrowRsError::ComputeError(
+            "decode stream poisoned after an earlier panic".into(),
+        )));
+    }
     match catch_unwind(AssertUnwindSafe(step)) {
+        Ok(Some(Err(err))) => {
+            // `arrow-array`'s C stream `get_next` turns error strings into a
+            // `CString` via `.expect(...)`; strip any NUL byte so it cannot
+            // abort across FFI.
+            let msg = err.to_string();
+            if msg.contains('\0') {
+                Some(Err(ArrowRsError::ComputeError(msg.replace('\0', " "))))
+            } else {
+                Some(Err(err))
+            }
+        }
         Ok(item) => item,
-        Err(payload) => Some(Err(ArrowRsError::ComputeError(format!(
-            "panic while decoding: {}",
-            panic_message(payload.as_ref())
-        )))),
+        Err(payload) => {
+            *poisoned = true;
+            let message = panic_message(payload.as_ref()).replace('\0', " ");
+            Some(Err(ArrowRsError::ComputeError(format!(
+                "panic while decoding: {message}"
+            ))))
+        }
     }
 }
 
@@ -1347,14 +2077,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 struct ParquetReader {
     inner: ParquetChunkIter,
     schema: SchemaRef,
+    poisoned: bool,
 }
 
 impl Iterator for ParquetReader {
     type Item = Result<RecordBatch, ArrowRsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let inner = &mut self.inner;
-        caught(move || inner.next().map(|r| r.map_err(Into::into)))
+        let ParquetReader {
+            inner, poisoned, ..
+        } = self;
+        caught(poisoned, move || {
+            inner.next().map(|r| r.map_err(Into::into))
+        })
     }
 }
 
@@ -1373,6 +2108,7 @@ struct DecodingReader {
     input: DecodingInput,
     decoder: ArrowDecoder,
     feedback: Option<BatchFeedback>,
+    poisoned: bool,
 }
 
 enum DecodingInput {
@@ -1412,8 +2148,9 @@ impl Iterator for DecodingReader {
             input,
             decoder,
             feedback,
+            poisoned,
         } = self;
-        caught(move || {
+        caught(poisoned, move || {
             let started = Instant::now();
             let batch = match input {
                 DecodingInput::Fixed(reader) => match reader.next()? {
@@ -1591,7 +2328,7 @@ impl PyBatchSize {
     }
 }
 
-/// Shared native policy for the Python JSONL loop. No decode or clock work is
+/// The predictive JSONL batch policy, for the predictor's calibration and benchmarks. No decode or clock work is
 /// performed at construction; callers report only completed real batches.
 #[pyclass(name = "_BatchTuner", module = "ultravin._ultravin")]
 struct PyBatchTuner {
@@ -1616,7 +2353,7 @@ impl PyBatchTuner {
         self.feedback.next_rows()
     }
 
-    fn observe(&mut self, rows: usize, seconds: f64, output_bytes: usize) -> PyResult<()> {
+    fn observe(&self, rows: usize, seconds: f64, output_bytes: usize) -> PyResult<()> {
         let elapsed = Duration::try_from_secs_f64(seconds).map_err(|_| {
             PyValueError::new_err("elapsed seconds must be finite and non-negative")
         })?;
@@ -1641,7 +2378,7 @@ impl PyBatchTuner {
         full: bool,
         now: Option<Bound<'_, PyDateTime>>,
     ) -> PyResult<String> {
-        check_years(&vins, &years)?;
+        check_years(vins.len(), &years)?;
         let (now_micros, _) = decode_clock(now.as_ref())?;
         Ok(py.detach(|| {
             self.feedback
@@ -1826,6 +2563,7 @@ fn decode_stream(
                 input,
                 decoder,
                 feedback: feedback.clone(),
+                poisoned: false,
             }))),
             schema,
             src: None,
@@ -1864,6 +2602,7 @@ fn decode_stream(
         reader: Mutex::new(Some(Box::new(ParquetReader {
             inner: iter,
             schema: schema.clone(),
+            poisoned: false,
         }))),
         schema,
         src: Some(src),
@@ -1923,6 +2662,9 @@ fn _ultravin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(predict_batch_size, m)?)?;
     m.add_function(wrap_pyfunction!(multi_valued, m)?)?;
     m.add_function(wrap_pyfunction!(elements, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup, m)?)?;
+    m.add_function(wrap_pyfunction!(models, m)?)?;
+    m.add_function(wrap_pyfunction!(wmis, m)?)?;
     m.add_function(wrap_pyfunction!(generate, m)?)?;
     m.add_function(wrap_pyfunction!(sweep, m)?)?;
     m.add_function(wrap_pyfunction!(cover_vins, m)?)?;
@@ -1930,49 +2672,16 @@ fn _ultravin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seeded, m)?)?;
     m.add_function(wrap_pyfunction!(decode_stream, m)?)?;
     m.add_function(wrap_pyfunction!(decode_compact, m)?)?;
-    m.add_function(wrap_pyfunction!(_write_batch_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(_cli, m)?)?;
     m.add_class::<DecodeStream>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
 
-/// Internal CLI path: decode `vins` and write their JSON Lines to the binary
-/// stream `out` as they decode, the bytes `_decode_batch_jsonl` returns.
-///
-/// The decode runs with the GIL released; it is taken back only to hand each
-/// batch's lines to `out.write`, and to check for signals after each one, so
-/// Ctrl-C stops the job as promptly as a write error does.
+/// The `ultravin` command: run the command line `args` (the program name
+/// first) on the process's own stdin, stdout and stderr, and return its exit
+/// code. Nothing passes through `sys.stdout`, and the GIL is released throughout.
 #[pyfunction]
-#[pyo3(signature = (vins, out, *, years = None, full = false, now = None, memory_bytes = 8 << 20))]
-fn _write_batch_jsonl(
-    py: Python<'_>,
-    vins: Vec<String>,
-    out: &Bound<'_, PyAny>,
-    years: Option<Vec<Option<i32>>>,
-    full: bool,
-    now: Option<Bound<'_, PyDateTime>>,
-    memory_bytes: usize,
-) -> PyResult<()> {
-    check_years(&vins, &years)?;
-    let (now_micros, _) = decode_clock(now.as_ref())?;
-    let write = out.getattr(intern!(py, "write"))?.unbind();
-    py.detach(|| {
-        ultravin::Db::embedded().write_batch_jsonl_at(
-            &vins,
-            years.as_deref(),
-            now_micros,
-            full,
-            memory_bytes,
-            |lines| {
-                Python::attach(|py| {
-                    write.call1(py, (pyo3::types::PyBytes::new(py, lines),))?;
-                    py.check_signals()
-                })
-            },
-        )
-    })
-    .map_err(|error| match error {
-        ultravin::WriteJsonlError::Write(error) => error,
-        ultravin::WriteJsonlError::Stream(error) => PyRuntimeError::new_err(error.to_string()),
-    })
+fn _cli(py: Python<'_>, args: Vec<OsString>) -> i32 {
+    py.detach(|| ultravin::cli::main(args))
 }
