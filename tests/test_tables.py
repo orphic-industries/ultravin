@@ -1,4 +1,4 @@
-"""`lookup`, `models` and `wmis` list vPIC's tables whole from the embedded artifact.
+"""`lookup`, `models`, `model_bodies` and `wmis` list vPIC's tables whole from the embedded artifact.
 
 The counts come from `vpic/manifest.json`, which records each table's rows in
 the pinned dump, so a data refresh moves them together. `wmis()` reads every
@@ -100,3 +100,52 @@ def test_wmis_read_makers_types_and_years() -> None:
         for (first, last), (after, _) in zip(row["filed_years"], row["filed_years"][1:], strict=False):
             assert last is not None
             assert first <= last < after - 1, "merged spans leave a gap between them"
+
+
+def _model_id(make: str, name: str) -> int:
+    make_id = next(row["id"] for row in uv.lookup("make") if row["name"] == make)
+    return next(m["id"] for m in uv.models() if m["name"] == name and make_id in m["make_ids"])
+
+
+def _bodies_in(model_id: int, year: int) -> set[str | None]:
+    names = {row["id"]: row["name"] for row in uv.lookup("bodystyle")}
+    return {
+        None if row["body_id"] is None else names[row["body_id"]]
+        for row in uv.model_bodies()
+        if row["model_id"] == model_id
+        and row["years"][0] <= year
+        and (row["years"][1] is None or year <= row["years"][1])
+    }
+
+
+def test_model_bodies_list_models_bodies_and_spans() -> None:
+    # A decode pattern can name a model id the model table lacks, so model
+    # ids aren't checked against it.
+    rows = uv.model_bodies()
+    bodies = {row["id"] for row in uv.lookup("bodystyle")}
+    assert rows
+    assert all(set(row) == {"model_id", "body_id", "years"} for row in rows)
+    assert {row["body_id"] for row in rows} - {None} <= bodies
+    key = [(r["model_id"], r["body_id"] is not None, r["body_id"] or 0, r["years"][0]) for r in rows]
+    assert key == sorted(key)
+    for row in rows:
+        first, last = row["years"]
+        assert last is None or first <= last
+
+
+@pytest.mark.parametrize("year", [2016, 2026])
+def test_model_bodies_give_a_camry_no_pickup(year: int) -> None:
+    bodies = _bodies_in(_model_id("Toyota", "Camry"), year)
+    assert "Sedan/Saloon" in bodies
+    assert "Pickup" not in bodies
+
+
+def test_model_bodies_give_an_accord_a_coupe_in_2015_and_not_in_2022() -> None:
+    accord = _model_id("Honda", "Accord")
+    assert "Coupe" in _bodies_in(accord, 2015)
+    assert "Coupe" not in _bodies_in(accord, 2022)
+    assert "Sedan/Saloon" in _bodies_in(accord, 2022)
+
+
+def test_model_bodies_give_a_2022_tacoma_a_pickup() -> None:
+    assert "Pickup" in _bodies_in(_model_id("Toyota", "Tacoma"), 2022)
