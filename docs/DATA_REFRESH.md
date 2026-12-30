@@ -64,9 +64,10 @@ oracle onto the new dump, re-freezes `tests/parity_corpus.json`, and gates:
   passing silently.
 
 - **pytest / cargo** — the offline suites. `tests/test_tables.py` reads the
-  new month's tables whole through `ultravin.lookup`, `models` and `wmis`, so a
-  WMI row vPIC holds wrong (a duplicate, a missing manufacturer or vehicle type,
-  an unknown truck type, a VIN schema whose years run backwards) fails here,
+  new month's tables whole through `ultravin.lookup`, `models`, `model_bodies`
+  and `wmis`, so a WMI row vPIC holds wrong (a duplicate, a missing
+  manufacturer or vehicle type, an unknown truck type, a VIN schema whose years
+  run backwards) fails here,
   naming the WMI.
 
 The behavioural cover baked into the artifact is recomputed from the *new* dump
@@ -144,6 +145,12 @@ elements in its `GATED` table with `normalize.diff_rows`: make, model, series,
 trim, body class, drive type, both fuel types, electrification level, the GVWR
 band and model year. The gate does not compare the error and correction
 elements.
+
+The gate also checks the wheel's `model_bodies()` against the wheel's own
+decodes. Each VIN that decodes to a model and a body must fall in a row that
+names that model and that body, in a span that holds the VIN's model year. A
+row with no body never holds a decoded body. The gate prints each VIN outside
+`model_bodies()` with its model, body and year, and exits 1.
 
 Each difference prints its VIN, element, field and both answers, and the gate
 exits 1. A VIN that the oracle crashes on is skipped only when
