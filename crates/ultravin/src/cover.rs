@@ -177,9 +177,11 @@ pub fn candidates(db: &Db, current_year: i32) -> Vec<(String, Option<Token>)> {
 }
 
 /// Characters a `Keys` position accepts. `None` is "anything".
-type Positions = Vec<Option<Vec<u8>>>;
+pub(crate) type Positions = Vec<Option<Vec<u8>>>;
 
-fn charsets(keys: &str) -> Positions {
+/// The characters each `Keys` position accepts. The cover's tie construction
+/// and [`Db::model_bodies`] read keys through this one function.
+pub(crate) fn charsets(keys: &str) -> Positions {
     let b = keys.as_bytes();
     let mut out: Positions = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -243,6 +245,115 @@ fn merge_keys(a: &str, b: &str) -> Option<String> {
         }
     }
     Some(merged)
+}
+
+/// The length of `var_keys`: VIN positions 4-8, `|`, then positions 10-17.
+pub(crate) const VAR_KEYS_LEN: usize = 14;
+
+/// The characters each `var_keys` position can hold, one bit per character:
+/// `0`-`9`, `A`-`Z`, then `|`. A position whose set is empty matches no VIN.
+pub(crate) type KeyBox = [u64; VAR_KEYS_LEN];
+
+const PIPE_BIT: u64 = 1 << 36;
+const ANY_CHAR: u64 = (1 << 37) - 1;
+
+fn char_bit(c: u8) -> u64 {
+    match c {
+        b'0'..=b'9' => 1 << (c - b'0'),
+        b'A'..=b'Z' => 1 << (c - b'A' + 10),
+        b'|' => PIPE_BIT,
+        _ => 0,
+    }
+}
+
+/// Every set of `chars` as a [`KeyBox`] position.
+fn bits(chars: impl IntoIterator<Item = u8>) -> u64 {
+    chars.into_iter().fold(0, |set, c| set | char_bit(c))
+}
+
+/// Does [`charsets`] read `keys` the way the decoder matches them?
+///
+/// It doesn't for an unterminated `[` (read as a literal), a reversed range or
+/// a `[` inside a class (each a regex the decoder can't use), `1-A` in a class
+/// (which `sqlwild_to_regex` rewrites to `1A`), `#` (a formula, matched on
+/// digits), `%` (any run of characters to `LIKE`), and `_` in a key with a
+/// class (a literal to the regex).
+fn reads_as_decoder(keys: &str) -> bool {
+    let b = keys.as_bytes();
+    if b.contains(&b'#') || b.contains(&b'%') || (b.contains(&b'[') && b.contains(&b'_')) {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'[' {
+            let Some((body, next)) = crate::keyspec::class_body(b, i) else {
+                return false;
+            };
+            if body.contains(&b'[')
+                || body.windows(3).any(|w| w == b"1-A")
+                || crate::keyspec::class_ranges(body).any(|(lo, hi)| lo > hi)
+            {
+                return false;
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// The VINs a pattern's `keys` match, as a [`KeyBox`], or `None` when
+/// [`charsets`] can't read them as the decoder does. A key longer than
+/// `var_keys` matches nothing.
+pub(crate) fn key_box(keys: &str) -> Option<KeyBox> {
+    if !reads_as_decoder(keys) {
+        return None;
+    }
+    let positions = charsets(keys);
+    if positions.len() > VAR_KEYS_LEN {
+        return Some([0; VAR_KEYS_LEN]);
+    }
+    let mut out = [ANY_CHAR; VAR_KEYS_LEN];
+    for (slot, set) in out.iter_mut().zip(&positions) {
+        if let Some(set) = set {
+            *slot = bits(set.iter().copied());
+        }
+    }
+    Some(out)
+}
+
+/// The `var_keys` of the VINs under `wmi` whose model year falls in
+/// `first..=last` (`None`: no end): VIN characters, `|` at the split, the
+/// year characters of those years at position 10, and a six-character WMI's
+/// last three characters at positions 12-14.
+pub(crate) fn vin_box(wmi: &str, first: i32, last: Option<i32>) -> KeyBox {
+    const VIN_CHARS: &[u8] = b"0123456789ABCDEFGHJKLMNPRSTUVWXYZ";
+    let mut out = [bits(VIN_CHARS.iter().copied()); VAR_KEYS_LEN];
+    out[5] = PIPE_BIT;
+    let years = match last {
+        Some(last) if last - first < 30 => first..=last,
+        _ => first..=first + 29,
+    };
+    out[6] = bits(years.map(|y| year_char(y) as u8));
+    if let [_, _, _, plant @ ..] = wmi.as_bytes() {
+        if plant.len() == 3 {
+            for (slot, &c) in out[8..11].iter_mut().zip(plant) {
+                *slot = char_bit(c);
+            }
+        }
+    }
+    out
+}
+
+/// `a` and `b` held at every position: the VINs both match.
+pub(crate) fn intersect(a: &KeyBox, b: &KeyBox) -> KeyBox {
+    std::array::from_fn(|i| a[i] & b[i])
+}
+
+/// Does some VIN match both?
+pub(crate) fn meets(a: &KeyBox, b: &KeyBox) -> bool {
+    a.iter().zip(b).all(|(x, y)| x & y != 0)
 }
 
 /// Does `var_keys` (VDS|VIS) satisfy this `Keys` spec?
@@ -556,6 +667,8 @@ pub fn compute(db: &Db, current_year: i32) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const MY_YEAR_CHARS: &[u8; 30] = b"ABCDEFGHJKLMNPRSTVWXY123456789";
+
     fn sig(tokens: &[&str]) -> HashSet<Token> {
         tokens.iter().map(|s| s.to_string()).collect()
     }
@@ -607,6 +720,57 @@ mod tests {
         assert_eq!(class_members(b"C-A"), Vec::<u8>::new());
         assert!(keys_match("CM826|3A004352", "[C-F]M826"));
         assert!(!keys_match("CM826|3A004352", "[D-F]M826"));
+    }
+
+    #[test]
+    fn key_box_refuses_keys_the_decoder_reads_otherwise() {
+        for keys in [
+            "[AB",    // unterminated: charsets reads a literal `[`
+            "[C-A]",  // reversed range
+            "[A[B]]", // a class inside a class
+            "[1-A]",  // sqlwild_to_regex rewrites it to [1A]
+            "1#",     // a formula
+            "A%",     // LIKE's any run
+            "[AB]_",  // a literal `_` to the regex
+        ] {
+            assert_eq!(key_box(keys), None, "{keys}");
+        }
+        assert!(key_box("A_C").is_some(), "`_` is any character to LIKE");
+        let k = key_box("[A-C]*9").expect("readable");
+        assert_eq!(k[0], bits(*b"ABC"));
+        assert_eq!(k[1], ANY_CHAR);
+        assert_eq!(k[2], char_bit(b'9'));
+        assert_eq!(k[3..], [ANY_CHAR; VAR_KEYS_LEN - 3]);
+        assert!(key_box("ABCDE|ABCDEFGH9").is_some_and(|k| k.contains(&0)));
+    }
+
+    #[test]
+    fn meets_needs_one_character_at_every_position() {
+        let (ab, bd, c) = (
+            key_box("[AB]C").unwrap(),
+            key_box("[BD]C").unwrap(),
+            key_box("C").unwrap(),
+        );
+        assert!(meets(&ab, &bd));
+        assert!(!meets(&ab, &c));
+        assert_eq!(intersect(&ab, &bd)[0], char_bit(b'B'));
+    }
+
+    #[test]
+    fn vin_box_holds_the_years_and_a_long_wmis_plant() {
+        let short = vin_box("1HG", 2015, Some(2016));
+        assert_eq!(short[5], PIPE_BIT);
+        assert_eq!(short[6], bits(*b"FG"));
+        assert_eq!(short[0] & bits(*b"IOQ"), 0);
+        // An open span, or one of 30 years, holds every year character.
+        assert_eq!(vin_box("1HG", 2015, None)[6], bits(*MY_YEAR_CHARS));
+        assert_eq!(vin_box("1HG", 1990, Some(2030))[6], bits(*MY_YEAR_CHARS));
+        let long = vin_box("1A9701", 2020, Some(2020));
+        assert_eq!(
+            long[8..11],
+            [char_bit(b'7'), char_bit(b'0'), char_bit(b'1')]
+        );
+        assert_eq!(long[7], short[7]);
     }
 
     #[test]
