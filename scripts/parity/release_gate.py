@@ -12,8 +12,15 @@ Each is compared with `normalize.diff_rows`, the same comparison the sweep and
 the answer key use, so a gated element's value and its provenance columns must
 both match. The gate does not compare the error and correction elements.
 
-Every difference prints its VIN, element, field and both answers, and the gate
-exits 1. A VIN the oracle crashes on has no answer to compare: it is skipped
+The gate also checks the wheel's `model_bodies()` against its own decodes:
+each VIN that decodes to a model and a body has to fall in a row naming that
+model and that body in a span holding its model year. A row with no body never
+covers a decoded body. A VIN that decodes without a model or a body isn't
+checked.
+
+Every difference prints its VIN, element, field and both answers, every VIN
+outside `model_bodies()` prints its model, body and year, and the gate exits 1.
+A VIN the oracle crashes on has no answer to compare: it is skipped
 when `scripts/known_problems.json` registers it as an oracle crash, and fails
 the gate otherwise. The gate also exits 1 when it compares no VIN, when the
 decodes do not come from the installed wheel, and when the oracle holds the
@@ -58,7 +65,8 @@ GATED: dict[int, str] = {
 # Runs inside the wheel's environment with `python -I`, so neither the working
 # directory nor PYTHONPATH can put this repository's `ultravin` on the path. A
 # `.pth` file still could, so `check_installed` tests where `ultravin` came from.
-# The first line names the module. Each line after it holds one VIN and the
+# The first line names the module and holds `model_bodies()`, each row as
+# `[model_id, body_id, first, last]`. Each line after it holds one VIN and the
 # gated elements of its `full=True` decode.
 _WHEEL_SIDE = """
 import json, sys
@@ -71,7 +79,8 @@ kinds = [
     ("seeded", uv.seeded(limit=args["seeded"]) if args["seeded"] else []),
     ("generate", uv.generate(args["generate"], seed=args["seed"]) if args["generate"] else []),
 ]
-print(json.dumps({"module": uv.__file__, "version": uv.__version__}), flush=True)
+bodies = [[r["model_id"], r["body_id"], *r["years"]] for r in uv.model_bodies()]
+print(json.dumps({"module": uv.__file__, "version": uv.__version__, "model_bodies": bodies}), flush=True)
 seen = set()
 for kind, vins in kinds:
     for vin in vins:
@@ -120,6 +129,61 @@ class Report:
     @property
     def ok(self) -> bool:
         return self.compared > 0 and not self.differences
+
+
+@dataclass(frozen=True)
+class Uncovered:
+    """A decoded model, body and model year that no `model_bodies()` row holds."""
+
+    vin: str
+    kind: str
+    model_id: int
+    body_id: int
+    year: int | None
+
+    def line(self) -> str:
+        return (
+            f"{self.vin} ({self.kind}) model {self.model_id} body {self.body_id} in {self.year}: not in model_bodies()"
+        )
+
+
+def _attribute(case: Case, element_id: int) -> int | None:
+    """The decoded attribute id of `element_id`, when it is a number."""
+    for e in case.elements:
+        if e.get("element_id") == element_id:
+            try:
+                return int(str(e.get("attribute_id")).strip())
+            except ValueError:
+                return None
+    return None
+
+
+def check_bodies(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int, list[Uncovered]]:
+    """How many cases decode to a model and a body, and those `rows` don't hold.
+
+    `rows` are `[model_id, body_id, first, last]`, `last` `None` for an open
+    span. A row with no body holds no decoded body. A case with no model year
+    is held by any span of its model and body.
+    """
+    spans: dict[tuple[int, int], list[tuple[int, int | None]]] = {}
+    for model_id, body_id, first, last in rows:
+        if body_id is not None:
+            spans.setdefault((model_id, body_id), []).append((first, last))
+    checked = 0
+    out: list[Uncovered] = []
+    for case in cases:
+        model_id, body_id = _attribute(case, 28), _attribute(case, 5)
+        if model_id is None or body_id is None:
+            continue
+        checked += 1
+        year = _attribute(case, 29)
+        held = any(
+            year is None or (first <= year and (last is None or year <= last))
+            for first, last in spans.get((model_id, body_id), [])
+        )
+        if not held:
+            out.append(Uncovered(case.vin, case.kind, model_id, body_id, year))
+    return checked, out
 
 
 def _element_name(element_id: Any) -> str:
@@ -279,6 +343,14 @@ def main(argv: list[str] | None = None) -> int:
         kinds = {k: sum(c.kind == k for c in cases) for k in ("cover", "seeded", "generate")}
         print(f"release-gate: ultravin {info['version']} from {info['module']}", file=sys.stderr)
         print(f"release-gate: {len(cases)} VINs {kinds}", file=sys.stderr)
+        with_body, outside = check_bodies(cases, info["model_bodies"])
+        for u in outside:
+            print(u.line())
+        print(
+            f"release-gate: {len(outside)} of {with_body} decoded model, body and year(s) "
+            f"outside {len(info['model_bodies'])} model_bodies() rows",
+            file=sys.stderr,
+        )
 
         # batch=1 keeps the connection in autocommit, so one oracle error cannot
         # abort a transaction that later decodes run in.
@@ -299,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if report.compared == 0:
         print("release-gate: no VIN was compared", file=sys.stderr)
-    return 0 if report.ok else 1
+    return 0 if report.ok and not outside else 1
 
 
 if __name__ == "__main__":
