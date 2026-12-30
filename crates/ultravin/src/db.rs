@@ -1025,7 +1025,7 @@ impl Db {
                 let Some(vts) = schema_types.get(&p.vinschemaid.to_native()) else {
                     continue;
                 };
-                if let Ok(model) = self.s(p.attributeid.to_native()).trim().parse::<i32>() {
+                if let Some(model) = self.int_attr(p.attributeid.to_native()) {
                     types.entry(model).or_default().extend_from_slice(vts);
                 }
             }
@@ -1053,7 +1053,8 @@ impl Db {
     /// gives its body to its models in its years.
     ///
     /// `body_id` is `None` where a model pattern overlaps no Body Class
-    /// pattern, and where a key or a body id can't be read: a doubt lists a
+    /// pattern, where its keys or the keys of a body row beside it can't be
+    /// read, and where it meets a body id that can't be read: a doubt lists a
     /// body or reads as unknown, never as impossible. A model pattern whose
     /// bodies come from engine models or vehicle specs alone also gets a
     /// `None` row. A model pattern that overlaps some Body Class pattern gets
@@ -1068,7 +1069,7 @@ impl Db {
     fn find_model_bodies(&self) -> Vec<ModelBody> {
         use crate::cover::{intersect, meets, vin_box};
 
-        let keys = self.schema_body_keys();
+        let schema_keys = self.schema_body_keys();
         let mut found: std::collections::HashMap<(i32, Option<i32>), Vec<YearSpan>> =
             std::collections::HashMap::new();
         let mut pairs: Vec<(i32, Option<i32>)> = Vec::new();
@@ -1094,12 +1095,12 @@ impl Db {
                     .collect();
                 live.sort_unstable();
                 live.dedup();
-                let frame = vin_box(wmi, first, last);
+                let frame = vin_box(wmi);
                 // Each body row in force, cut to this WMI's VINs in these years;
                 // a row no such VIN matches drops out.
                 let bodies: Vec<&BodyKeys> = live
                     .iter()
-                    .filter_map(|sid| keys.get(sid))
+                    .filter_map(|sid| schema_keys.get(sid))
                     .flat_map(|k| &k.bodies)
                     .collect();
                 let bodies: Vec<(Option<i32>, Option<KeyBox>, bool)> = bodies
@@ -1115,7 +1116,7 @@ impl Db {
                 pairs.clear();
                 for (model, model_keys) in live
                     .iter()
-                    .filter_map(|sid| keys.get(sid))
+                    .filter_map(|sid| schema_keys.get(sid))
                     .flat_map(|k| &k.models)
                 {
                     let target = match model_keys {
@@ -1128,7 +1129,10 @@ impl Db {
                         }
                         None => None,
                     };
+                    // A body row whose keys can't be read might meet the
+                    // model, so it lists its body and reads as unknown.
                     let mut named = false;
+                    let mut unknown = target.is_none();
                     for (body, body_keys, names_body) in &bodies {
                         let hit = match (&target, body_keys) {
                             (Some(t), Some(k)) => meets(t, k),
@@ -1137,9 +1141,10 @@ impl Db {
                         if hit {
                             pairs.push((*model, *body));
                             named |= *names_body;
+                            unknown |= body_keys.is_none();
                         }
                     }
-                    if target.is_none() || !named {
+                    if unknown || !named {
                         pairs.push((*model, None));
                     }
                 }
@@ -1195,11 +1200,15 @@ impl Db {
         out
     }
 
+    /// The arena string `attr` as an id, when it holds a number.
+    fn int_attr(&self, attr: u32) -> Option<i32> {
+        self.s(attr).trim().parse::<i32>().ok()
+    }
+
     /// Each VIN schema's Model rows and body rows, keyed by schema id.
     fn schema_body_keys(&self) -> IntMap<i32, SchemaBodyKeys> {
         use crate::cover::key_box;
 
-        let body_of = |attr: u32| self.s(attr).trim().parse::<i32>().ok();
         let mut out: IntMap<i32, SchemaBodyKeys> = IntMap::default();
         for p in self.patterns() {
             let element = p.elementid.to_native();
@@ -1211,12 +1220,12 @@ impl Db {
             let schema = out.entry(p.vinschemaid.to_native()).or_default();
             match element {
                 28 => {
-                    if let Ok(model) = self.s(attr).trim().parse::<i32>() {
+                    if let Some(model) = self.int_attr(attr) {
                         schema.models.push((model, keys));
                     }
                 }
                 5 => {
-                    let body = body_of(attr);
+                    let body = self.int_attr(attr);
                     schema.bodies.push(BodyKeys {
                         body,
                         names_body: body.is_some() && keys.is_some(),
@@ -1231,7 +1240,7 @@ impl Db {
                     for child in self.enginemodelpatterns_for(engine.id.to_native()) {
                         if child.elementid.to_native() == 5 {
                             schema.bodies.push(BodyKeys {
-                                body: body_of(child.attributeid.to_native()),
+                                body: self.int_attr(child.attributeid.to_native()),
                                 names_body: false,
                                 keys,
                             });
@@ -1258,7 +1267,7 @@ impl Db {
                     if p.iskey || p.elementid.to_native() != 5 {
                         continue;
                     }
-                    let body = self.s(p.attributeid.to_native()).trim().parse::<i32>().ok();
+                    let body = self.int_attr(p.attributeid.to_native());
                     let years: Vec<i32> = self
                         .vspecschema_years_for(id)
                         .iter()
@@ -2892,8 +2901,10 @@ mod listing_tests {
         assert_eq!(
             db.model_bodies(),
             [
-                // Body 3 can't share a VIN with model 100. Body 12 is spec
+                // Body 3 can't share a VIN with model 100. Body 13's keys
+                // can't be read, so model 100 is unknown too. Body 12 is spec
                 // 71's, in model 100's years; spec 72 is skipped.
+                row(100, None, (1981, Some(1992))),
                 row(100, Some(2), (1981, Some(1992))),
                 row(100, Some(12), (1981, Some(1992))),
                 row(100, Some(13), (1981, Some(1992))),
@@ -2930,6 +2941,7 @@ mod listing_tests {
         assert_eq!(
             model_100,
             [
+                (None, (1981, Some(1999))),
                 (Some(2), (1981, Some(1999))),
                 (Some(7), (1995, Some(1999))),
                 (Some(12), (1981, Some(1999))),
