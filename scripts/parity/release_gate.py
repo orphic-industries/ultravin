@@ -22,9 +22,9 @@ Every difference prints its VIN, element, field and both answers, every VIN
 outside `model_bodies()` prints its model, body and year, and the gate exits 1.
 A VIN the oracle crashes on has no answer to compare: it is skipped
 when `scripts/known_problems.json` registers it as an oracle crash, and fails
-the gate otherwise. The gate also exits 1 when it compares no VIN, when the
-decodes do not come from the installed wheel, and when the oracle holds the
-fast-procs rewrite. Otherwise it exits 0.
+the gate otherwise. The gate also exits 1 when it compares no VIN, when no VIN
+decodes to a model and a body, when the decodes do not come from the installed
+wheel, and when the oracle holds the fast-procs rewrite. Otherwise it exits 0.
 
     uv run -- python -m scripts.parity.release_gate target/wheels/<the wheel>.whl
 """
@@ -371,7 +371,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if report.compared == 0:
         print("release-gate: no VIN was compared", file=sys.stderr)
-    return 0 if report.ok and not outside else 1
+    if with_body == 0:
+        print("release-gate: no VIN decoded to a model and a body", file=sys.stderr)
+    return 0 if report.ok and with_body and not outside else 1
 
 
 if __name__ == "__main__":

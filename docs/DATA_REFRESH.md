@@ -156,8 +156,10 @@ Each difference prints its VIN, element, field and both answers, and the gate
 exits 1. A VIN that the oracle crashes on is skipped only when
 `scripts/known_problems.json` registers it as an `oracle-crash`. Any other crash
 fails the gate. The gate also fails when it compares no VIN, and when the
-decodes come from this repository instead of the installed wheel. Exit 0 means
-that the gate compared at least one VIN and found no difference.
+decodes come from this repository instead of the installed wheel. It also fails
+when no VIN decodes to a model and a body. Exit 0 means that the gate compared
+at least one VIN, found no difference, and found every decoded model and body
+in `model_bodies()`.
 
 ## A failed statement stops the oracle load
 
