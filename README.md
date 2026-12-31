@@ -53,8 +53,9 @@ It runs three workflows:
    (`manylinux_2_17`), linux aarch64 (`manylinux_2_28`) and macOS arm64.
 3. The workflow loads the dump into the Postgres oracle and runs
    `scripts/parity/release_gate.py` on the linux x86_64 wheel. The gate decodes
-   VINs the wheel generates from its own data, with the wheel and with NHTSA's
-   unmodified `spvindecode`, and fails on any difference. It also fails when a
+   VINs the wheel generates from its own data, and a VIN for each prefix that
+   NHTSA's `VinDescriptor` table fixes to a model year, with the wheel and with
+   NHTSA's unmodified `spvindecode`, and fails on any difference. It also fails when a
    VIN decodes to a model and a body that the wheel's `model_bodies()` doesn't
    list for the VIN's model year.
 4. If the comparison passes, the workflow pushes `data/vpic-<YYYY_MM>` and opens
