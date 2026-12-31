@@ -53,8 +53,9 @@ It runs three workflows:
    (`manylinux_2_17`), linux aarch64 (`manylinux_2_28`) and macOS arm64.
 3. The workflow loads the dump into the Postgres oracle and runs
    `scripts/parity/release_gate.py` on the linux x86_64 wheel. The gate decodes
-   VINs the wheel generates from its own data, with the wheel and with NHTSA's
-   unmodified `spvindecode`, and fails on any difference. It also fails when a
+   VINs the wheel generates from its own data, and a VIN for each prefix that
+   NHTSA's `VinDescriptor` table fixes to a model year, with the wheel and with
+   NHTSA's unmodified `spvindecode`, and fails on any difference. It also fails when a
    VIN decodes to a model and a body that the wheel's `model_bodies()` doesn't
    list for the VIN's model year.
 4. If the comparison passes, the workflow pushes `data/vpic-<YYYY_MM>` and opens
@@ -68,10 +69,10 @@ It runs three workflows:
    month's tag exists.
 
 The release tag and the wheel version both carry the month: tag
-`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. To release
+`v4.0.1-vpic2026_12` holds wheels of version `4.0.1+vpic.2026.12`. To release
 a month again after a code change, set `MONTH_BUILD` in `vpic-release.yaml` to
-the month and a build number from 2: `2026_11.2` publishes tag
-`v4.0.0-vpic2026_11.2` with wheels of version `4.0.0+vpic.2026.11.2`, and the
+the month and a build number from 2: `2026_12.2` publishes tag
+`v4.0.1-vpic2026_12.2` with wheels of version `4.0.1+vpic.2026.12.2`, and the
 month's earlier release stays. The release
 lists each wheel's SHA-256 in its notes and in `SHA256SUMS`.
 `ultravin.provenance()` reports the month inside the wheel.

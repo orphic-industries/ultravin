@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from scripts.parity import release_gate
+from scripts.parity import generator, release_gate
 
 VIN = "1HGCM82633A004352"
 
@@ -139,17 +139,24 @@ def _stub_wheel(
     cases: list[release_gate.Case],
     oracle_values: dict[int, str],
     bodies: list[list[Any]] | None = None,
-) -> None:
+    descriptors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Stub the wheel and the oracle; the returned dict collects `wheel_cases`' arguments."""
     bodies = bodies or []
+    called: dict[str, Any] = {}
 
-    def wheel_cases(wheel: Path, **_: Any) -> tuple[dict[str, Any], list[release_gate.Case]]:
+    def wheel_cases(wheel: Path, **kwargs: Any) -> tuple[dict[str, Any], list[release_gate.Case]]:
+        called.update(kwargs)
         info = {"module": "/env/site-packages/ultravin/__init__.py", "version": "0.0.0", "model_bodies": bodies}
         return info, cases
 
     monkeypatch.setattr(release_gate, "wheel_cases", wheel_cases)
     monkeypatch.setattr(release_gate.oracle, "connect", lambda batch: contextlib.nullcontext(object()))
     monkeypatch.setattr(release_gate, "check_unmodified", lambda conn: None)
+    pinned = ["KNDJH741*85"] if descriptors is None else descriptors
+    monkeypatch.setattr(release_gate, "pinned_descriptors", lambda conn: pinned)
     monkeypatch.setattr(release_gate, "_oracle_decoder", lambda conn: _oracle(oracle_values))
+    return called
 
 
 # The decoded attribute ids of an Accord (model 1861) Coupe (body 3) in 2003.
@@ -272,6 +279,90 @@ def test_main_exits_1_when_no_vin_is_compared(
     assert "no VIN was compared" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("descriptor", "vin"),
+    [("KNDJH741*85", "KNDJH741485111111"), ("1P9CMG4A*PE843", "1P9CMG4A3PE843111")],
+)
+def test_a_pinned_vin_keeps_its_descriptor_and_a_valid_check_digit(descriptor: str, vin: str) -> None:
+    assert release_gate.pinned_vin(descriptor) == vin
+    assert generator.check_digit(list(vin)) == vin[8]
+
+
+@pytest.mark.parametrize(
+    ("vin", "descriptor"),
+    [("KNDJH741485111111", "KNDJH741*85"), ("1P9CMG4A3PE843111", "1P9CMG4A*PE843"), ("knd", "KND********")],
+)
+def test_vin_descriptor_follows_fvindescriptor(vin: str, descriptor: str) -> None:
+    assert release_gate.vin_descriptor(vin) == descriptor
+
+
+def _pinned_case(keys: str) -> tuple[release_gate.Case, list[dict[str, Any]]]:
+    element = {**_wheel_element(29, "2009"), "keys": keys}
+    row = {**_oracle_row(29, "2009"), "itemkeys": keys}
+    return release_gate.Case("KNDJH741485111111", "pinned", [element]), [row]
+
+
+def test_a_pinned_vin_with_its_year_from_the_descriptor_passes() -> None:
+    case, rows = _pinned_case("KNDJH741*85")
+
+    assert release_gate.differences(case, rows) == []
+
+
+def test_a_pinned_vin_both_sides_decode_by_the_usual_passes_fails() -> None:
+    case, rows = _pinned_case("***X*|Y")
+
+    (d,) = release_gate.differences(case, rows)
+    assert d.line() == (
+        "KNDJH741485111111 (pinned) Model Year keys, not 'KNDJH741*85': oracle='***X*|Y' wheel='***X*|Y'"
+    )
+
+
+def test_an_oracle_with_no_vindescriptor_table_stops_the_gate() -> None:
+    psycopg = pytest.importorskip("psycopg")
+
+    class _Missing:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            raise psycopg.errors.UndefinedTable('relation "vpic.vindescriptor" does not exist')
+
+    class _Conn:
+        def cursor(self) -> _Missing:
+            return _Missing()
+
+    with pytest.raises(release_gate.GateError, match=r"no vpic\.VinDescriptor"):
+        release_gate.pinned_descriptors(_Conn())
+
+
+def test_main_hands_the_wheel_a_vin_for_each_pinned_descriptor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    called = _stub_wheel(
+        monkeypatch,
+        [_id_case(_ACCORD_COUPE_2003)],
+        _ACCORD_COUPE_2003,
+        bodies=[[1861, 3, 2003, 2003]],
+        descriptors=["KNDJH741*85", "1P9CMG4A*PE843"],
+    )
+
+    assert release_gate.main([wheel]) == 0
+    assert called["pinned"] == ["KNDJH741485111111", "1P9CMG4A3PE843111"]
+    capsys.readouterr()
+
+
+def test_main_exits_1_when_the_oracle_pins_no_descriptor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(monkeypatch, [_id_case(_ACCORD_COUPE_2003)], _ACCORD_COUPE_2003, descriptors=[])
+
+    assert release_gate.main([wheel]) == 1
+    assert "vpic.VinDescriptor holds no descriptor" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("path", ["", "target/wheels", "ultravin.tar.gz"])
 def test_main_refuses_a_path_that_is_not_a_wheel(path: str) -> None:
     with pytest.raises(SystemExit, match="2"):
@@ -332,4 +423,4 @@ def test_a_failed_wheel_install_stops_the_gate(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(release_gate.subprocess, "run", lambda *a, **k: _Failed())
 
     with pytest.raises(release_gate.GateError, match="no such wheel"):
-        release_gate.wheel_cases(tmp_path / "x.whl", cover=None, seeded=0, generate=0, seed=0)
+        release_gate.wheel_cases(tmp_path / "x.whl", pinned=[], cover=None, seeded=0, generate=0, seed=0)
