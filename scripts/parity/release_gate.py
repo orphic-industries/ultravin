@@ -194,6 +194,31 @@ def _element_name(element_id: Any) -> str:
     return GATED.get(element_id, f"element {element_id}")
 
 
+def vin_descriptor(vin: str) -> str:
+    """`fVinDescriptor`: positions 1-11 with `*` at 9, or 1-14 when position 3 is `9`."""
+    padded = (vin.strip() + "*" * 17)[:17]
+    masked = padded[:8] + "*" + padded[9:]
+    return (masked[:14] if masked[2] == "9" else masked[:11]).upper()
+
+
+def _keys(rows: Iterable[dict[str, Any]], element_key: str, element_id: int, keys: str) -> str | None:
+    return next((r.get(keys) for r in rows if r.get(element_key) == element_id), None)
+
+
+def _unpinned(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Difference]:
+    """A pinned VIN whose oracle model year doesn't come from its descriptor.
+
+    Without this, a descriptor neither side reads would decode through the usual
+    passes, both sides would agree, and the gate would count it as checked.
+    """
+    descriptor = vin_descriptor(case.vin)
+    theirs = _keys(oracle_rows, "itemelementid", 29, "itemkeys")
+    if theirs == descriptor:
+        return []
+    mine = _keys(case.elements, "element_id", 29, "keys")
+    return [Difference(case.vin, case.kind, "Model Year", f"keys, not {descriptor!r}", theirs, mine)]
+
+
 def differences(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Difference]:
     """The gated elements' differences between the oracle's rows and the wheel's."""
     theirs = [normalize.from_oracle(r) for r in oracle_rows if r["itemelementid"] in GATED]
@@ -209,6 +234,8 @@ def differences(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Differenc
     out += [
         Difference(case.vin, case.kind, _element_name(r["element_id"]), "row", None, r["value"]) for r in d["extra"]
     ]
+    if case.kind == "pinned":
+        out += _unpinned(case, oracle_rows)
     # A missing or extra row already changes the group sequence; the order is a
     # difference of its own only when both sides hold the same rows.
     if not d["order_ok"] and not d["missing"] and not d["extra"]:
@@ -321,9 +348,16 @@ def check_unmodified(conn: Any) -> None:
 
 def pinned_descriptors(conn: Any) -> list[str]:
     """The VIN descriptors the oracle's `vpic.VinDescriptor` fixes to a model year."""
-    with conn.cursor() as cur:
-        cur.execute("select descriptor from vpic.vindescriptor order by descriptor")
-        return [row["descriptor"] for row in cur.fetchall()]
+    # Lazy, like _oracle_decoder: importing this module must not need psycopg.
+    import psycopg  # noqa: PLC0415
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select descriptor from vpic.vindescriptor order by descriptor")
+            return [row["descriptor"] for row in cur.fetchall()]
+    except psycopg.errors.UndefinedTable as e:
+        msg = "the oracle has no vpic.VinDescriptor, so no fixed model year is checked"
+        raise GateError(msg) from e
 
 
 def pinned_vin(descriptor: str) -> str:

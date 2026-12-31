@@ -288,6 +288,56 @@ def test_a_pinned_vin_keeps_its_descriptor_and_a_valid_check_digit(descriptor: s
     assert generator.check_digit(list(vin)) == vin[8]
 
 
+@pytest.mark.parametrize(
+    ("vin", "descriptor"),
+    [("KNDJH741485111111", "KNDJH741*85"), ("1P9CMG4A3PE843111", "1P9CMG4A*PE843"), ("knd", "KND********")],
+)
+def test_vin_descriptor_follows_fvindescriptor(vin: str, descriptor: str) -> None:
+    assert release_gate.vin_descriptor(vin) == descriptor
+
+
+def _pinned_case(keys: str) -> tuple[release_gate.Case, list[dict[str, Any]]]:
+    element = {**_wheel_element(29, "2009"), "keys": keys}
+    row = {**_oracle_row(29, "2009"), "itemkeys": keys}
+    return release_gate.Case("KNDJH741485111111", "pinned", [element]), [row]
+
+
+def test_a_pinned_vin_with_its_year_from_the_descriptor_passes() -> None:
+    case, rows = _pinned_case("KNDJH741*85")
+
+    assert release_gate.differences(case, rows) == []
+
+
+def test_a_pinned_vin_both_sides_decode_by_the_usual_passes_fails() -> None:
+    case, rows = _pinned_case("***X*|Y")
+
+    (d,) = release_gate.differences(case, rows)
+    assert d.line() == (
+        "KNDJH741485111111 (pinned) Model Year keys, not 'KNDJH741*85': oracle='***X*|Y' wheel='***X*|Y'"
+    )
+
+
+def test_an_oracle_with_no_vindescriptor_table_stops_the_gate() -> None:
+    psycopg = pytest.importorskip("psycopg")
+
+    class _Missing:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            raise psycopg.errors.UndefinedTable('relation "vpic.vindescriptor" does not exist')
+
+    class _Conn:
+        def cursor(self) -> _Missing:
+            return _Missing()
+
+    with pytest.raises(release_gate.GateError, match=r"no vpic\.VinDescriptor"):
+        release_gate.pinned_descriptors(_Conn())
+
+
 def test_main_hands_the_wheel_a_vin_for_each_pinned_descriptor(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
 ) -> None:

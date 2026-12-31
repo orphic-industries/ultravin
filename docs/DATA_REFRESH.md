@@ -142,7 +142,8 @@ holds the rewritten procedures. The VINs are one VIN for each descriptor that
 the oracle's `vpic.VinDescriptor` fixes to a model year, every `cover_vins()`
 VIN, 1,000 from `seeded()` and 1,000 from `generate()`. Change the last three
 counts with `ARGS="--cover N --seeded N --generate N"`. The gate fails when
-`vpic.VinDescriptor` holds no descriptor. The gate compares the vehicle
+`vpic.VinDescriptor` is missing or empty, and when the oracle doesn't take a
+pinned VIN's model year from its descriptor. The gate compares the vehicle
 elements in its `GATED` table with `normalize.diff_rows`: make, model, series,
 trim, body class, drive type, both fuel types, electrification level, the GVWR
 band and model year. The gate does not compare the error and correction
