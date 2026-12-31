@@ -1,7 +1,9 @@
 """Release gate: a built wheel must decode like NHTSA's unmodified procedure.
 
 Installs the wheel into a throwaway environment, asks it for VINs from its own
-data (`cover_vins()`, `seeded()` and `generate()`), and decodes each one twice:
+data (`cover_vins()`, `seeded()` and `generate()`), adds one VIN for each VIN
+descriptor the oracle's `vpic.VinDescriptor` fixes to a model year, and decodes
+each one twice:
 with the installed wheel, and with `vpic.spvindecode` in the parity oracle
 (`make oracle-up`, then `make oracle-load DUMP=...` with
 `ULTRAVIN_ORACLE_FAST_PROCS` unset, so the procedure is NHTSA's own text).
@@ -23,8 +25,9 @@ outside `model_bodies()` prints its model, body and year, and the gate exits 1.
 A VIN the oracle crashes on has no answer to compare: it is skipped
 when `scripts/known_problems.json` registers it as an oracle crash, and fails
 the gate otherwise. The gate also exits 1 when it compares no VIN, when no VIN
-decodes to a model and a body, when the decodes do not come from the installed
-wheel, and when the oracle holds the fast-procs rewrite. Otherwise it exits 0.
+decodes to a model and a body, when the oracle's `vpic.VinDescriptor` is
+empty, when the decodes do not come from the installed wheel, and when the
+oracle holds the fast-procs rewrite. Otherwise it exits 0.
 
     uv run -- python -m scripts.parity.release_gate target/wheels/<the wheel>.whl
 """
@@ -41,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.parity import normalize, oracle
+from scripts.parity import generator, normalize, oracle
 from scripts.refresh import ORACLE_CRASH_VINS
 
 REPO = Path(__file__).resolve().parents[2]
@@ -75,6 +78,7 @@ import ultravin as uv
 args = json.loads(sys.argv[1])
 gated = set(args["gated"])
 kinds = [
+    ("pinned", args["pinned"]),
     ("cover", uv.cover_vins() if args["cover"] is None else uv.cover_vins()[: args["cover"]]),
     ("seeded", uv.seeded(limit=args["seeded"]) if args["seeded"] else []),
     ("generate", uv.generate(args["generate"], seed=args["seed"]) if args["generate"] else []),
@@ -190,6 +194,31 @@ def _element_name(element_id: Any) -> str:
     return GATED.get(element_id, f"element {element_id}")
 
 
+def vin_descriptor(vin: str) -> str:
+    """`fVinDescriptor`: positions 1-11 with `*` at 9, or 1-14 when position 3 is `9`."""
+    padded = (vin.strip() + "*" * 17)[:17]
+    masked = padded[:8] + "*" + padded[9:]
+    return (masked[:14] if masked[2] == "9" else masked[:11]).upper()
+
+
+def _keys(rows: Iterable[dict[str, Any]], element_key: str, element_id: int, keys: str) -> str | None:
+    return next((r.get(keys) for r in rows if r.get(element_key) == element_id), None)
+
+
+def _unpinned(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Difference]:
+    """A pinned VIN whose oracle model year doesn't come from its descriptor.
+
+    Without this, a descriptor neither side reads would decode through the usual
+    passes, both sides would agree, and the gate would count it as checked.
+    """
+    descriptor = vin_descriptor(case.vin)
+    theirs = _keys(oracle_rows, "itemelementid", 29, "itemkeys")
+    if theirs == descriptor:
+        return []
+    mine = _keys(case.elements, "element_id", 29, "keys")
+    return [Difference(case.vin, case.kind, "Model Year", f"keys, not {descriptor!r}", theirs, mine)]
+
+
 def differences(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Difference]:
     """The gated elements' differences between the oracle's rows and the wheel's."""
     theirs = [normalize.from_oracle(r) for r in oracle_rows if r["itemelementid"] in GATED]
@@ -205,6 +234,8 @@ def differences(case: Case, oracle_rows: list[dict[str, Any]]) -> list[Differenc
     out += [
         Difference(case.vin, case.kind, _element_name(r["element_id"]), "row", None, r["value"]) for r in d["extra"]
     ]
+    if case.kind == "pinned":
+        out += _unpinned(case, oracle_rows)
     # A missing or extra row already changes the group sequence; the order is a
     # difference of its own only when both sides hold the same rows.
     if not d["order_ok"] and not d["missing"] and not d["extra"]:
@@ -242,13 +273,24 @@ def compare(
 def wheel_cases(
     wheel: Path,
     *,
+    pinned: list[str],
     cover: int | None,
     seeded: int,
     generate: int,
     seed: int,
 ) -> tuple[dict[str, Any], list[Case]]:
-    """Install `wheel` into a throwaway environment and read its VINs and decodes."""
-    args = {"cover": cover, "seeded": seeded, "generate": generate, "seed": seed, "gated": sorted(GATED)}
+    """Install `wheel` into a throwaway environment and read its VINs and decodes.
+
+    `pinned` VINs are decoded first, ahead of the wheel's own.
+    """
+    args = {
+        "pinned": pinned,
+        "cover": cover,
+        "seeded": seeded,
+        "generate": generate,
+        "seed": seed,
+        "gated": sorted(GATED),
+    }
     cmd = [
         "uv",
         "run",
@@ -304,6 +346,38 @@ def check_unmodified(conn: Any) -> None:
         raise GateError(msg)
 
 
+def pinned_descriptors(conn: Any) -> list[str]:
+    """The VIN descriptors the oracle's `vpic.VinDescriptor` fixes to a model year."""
+    # Lazy, like _oracle_decoder: importing this module must not need psycopg.
+    import psycopg  # noqa: PLC0415
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select descriptor from vpic.vindescriptor order by descriptor")
+            return [row["descriptor"] for row in cur.fetchall()]
+    except psycopg.errors.UndefinedTable as e:
+        msg = "the oracle has no vpic.VinDescriptor, so no fixed model year is checked"
+        raise GateError(msg) from e
+
+
+def pinned_vin(descriptor: str) -> str:
+    """A VIN with `descriptor` (`fVinDescriptor`'s 11 or 14 characters, `*` at
+    position 9), a serial of 1s and a valid check digit."""
+    chars = list(descriptor.ljust(17, "1"))
+    chars[8] = "0"  # weight 0: any valid character leaves the digit unchanged
+    chars[8] = generator.check_digit(chars)
+    return "".join(chars)
+
+
+def pinned_vins(conn: Any) -> list[str]:
+    """A VIN for each descriptor the oracle pins; fails when it pins none."""
+    descriptors = pinned_descriptors(conn)
+    if not descriptors:
+        msg = "the oracle's vpic.VinDescriptor holds no descriptor, so no fixed model year is checked"
+        raise GateError(msg)
+    return [pinned_vin(d) for d in descriptors]
+
+
 def _oracle_decoder(conn: Any) -> Callable[[str], list[dict[str, Any]]]:
     # Lazy, like scripts.parity.oracle: importing this module must not need psycopg.
     import psycopg  # noqa: PLC0415
@@ -336,26 +410,30 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.monotonic()
     try:
-        info, cases = wheel_cases(
-            args.wheel, cover=args.cover, seeded=args.seeded, generate=args.generate, seed=args.seed
-        )
-        check_installed(info)
-        kinds = {k: sum(c.kind == k for c in cases) for k in ("cover", "seeded", "generate")}
-        print(f"release-gate: ultravin {info['version']} from {info['module']}", file=sys.stderr)
-        print(f"release-gate: {len(cases)} VINs {kinds}", file=sys.stderr)
-        with_body, outside = check_bodies(cases, info["model_bodies"])
-        for u in outside:
-            print(u.line())
-        print(
-            f"release-gate: {len(outside)} of {with_body} decoded model, body and year(s) "
-            f"outside {len(info['model_bodies'])} model_bodies() rows",
-            file=sys.stderr,
-        )
-
         # batch=1 keeps the connection in autocommit, so one oracle error cannot
         # abort a transaction that later decodes run in.
         with oracle.connect(batch=1) as conn:
             check_unmodified(conn)
+            info, cases = wheel_cases(
+                args.wheel,
+                pinned=pinned_vins(conn),
+                cover=args.cover,
+                seeded=args.seeded,
+                generate=args.generate,
+                seed=args.seed,
+            )
+            check_installed(info)
+            kinds = {k: sum(c.kind == k for c in cases) for k in ("pinned", "cover", "seeded", "generate")}
+            print(f"release-gate: ultravin {info['version']} from {info['module']}", file=sys.stderr)
+            print(f"release-gate: {len(cases)} VINs {kinds}", file=sys.stderr)
+            with_body, outside = check_bodies(cases, info["model_bodies"])
+            for u in outside:
+                print(u.line())
+            print(
+                f"release-gate: {len(outside)} of {with_body} decoded model, body and year(s) "
+                f"outside {len(info['model_bodies'])} model_bodies() rows",
+                file=sys.stderr,
+            )
             report = compare(cases, _oracle_decoder(conn), ORACLE_CRASH_VINS)
     except GateError as e:
         print(f"release-gate: {e}", file=sys.stderr)
