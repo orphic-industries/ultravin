@@ -1,7 +1,8 @@
 //! The `Keys` bracket-class mini-language, in one place.
 //!
 //! A `Keys` spec (e.g. `[A-C]M82[67]`) is walked position by position by the VIN
-//! generator and the cover builder. Every `[...]` position needs the same
+//! generator, the cover builder and `Db::model_bodies` (both through
+//! `cover::charsets`). Every `[...]` position needs the same
 //! primitive: locate the class, iterate its members, test membership, or take its
 //! first member. The `a-b` range kernel below was copy-pasted verbatim into four
 //! call sites; this is the single copy. Allocation-free and byte-oriented (VIN
@@ -16,7 +17,10 @@
 //! - `errors::valid_chars_in_regex` is a port of the SQL `fValidCharsInRegEx`:
 //!   regex-engine-backed, restricted to the VALIDCHARS alphabet and case-folded.
 //!
-//! Unifying either would change output.
+//! Unifying either would change output. `Db::model_bodies` reads a pattern's keys
+//! here and not through the matcher, so `cover::key_box` refuses the keys this
+//! reading and the matcher's would disagree on (an unterminated or reversed
+//! class, `1-A`, `#`, `%`, `_` beside a class), and they count as unknown.
 
 /// The inclusive `(lo, hi)` byte ranges of a class body (the bytes between `[`
 /// and `]`). A bare byte `b` is the singleton `(b, b)`; `a-b` is a range only

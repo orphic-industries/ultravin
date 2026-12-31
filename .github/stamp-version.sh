@@ -4,20 +4,22 @@
 # The version flows everywhere: maturin reads it for the wheel/sdist (pyproject's
 # dynamic version), and the py crate exposes it as ultravin.__version__.
 #
-#   vX.Y.Z              -> X.Y.Z
-#   vX.Y.Z-vpicYYYY_MM  -> X.Y.Z+vpic.YYYY.MM  (vpic-release.yaml's month tags)
+#   vX.Y.Z                -> X.Y.Z
+#   vX.Y.Z-vpicYYYY_MM    -> X.Y.Z+vpic.YYYY.MM    (vpic-release.yaml's month tags)
+#   vX.Y.Z-vpicYYYY_MM.N  -> X.Y.Z+vpic.YYYY.MM.N  (a month's build N, from 2)
 #
-# The month rides in semver build metadata, which maturin carries into the
-# wheel as a PEP 440 local version.
+# The month and the build number ride in semver build metadata, which maturin
+# carries into the wheel as a PEP 440 local version. A month's first build
+# carries no build number.
 set -euo pipefail
 
-TAG="${1:?usage: stamp-version.sh vX.Y.Z[-vpicYYYY_MM]}"
+TAG="${1:?usage: stamp-version.sh vX.Y.Z[-vpicYYYY_MM[.N]]}"
 if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     V="${BASH_REMATCH[1]}"
-elif [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-vpic([0-9]{4})_(0[1-9]|1[0-2])$ ]]; then
-    V="${BASH_REMATCH[1]}+vpic.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+elif [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-vpic([0-9]{4})_(0[1-9]|1[0-2])(\.([2-9]|[1-9][0-9]+))?$ ]]; then
+    V="${BASH_REMATCH[1]}+vpic.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
 else
-    echo "release tag must be vX.Y.Z or vX.Y.Z-vpicYYYY_MM, got: $TAG" >&2
+    echo "release tag must be vX.Y.Z, vX.Y.Z-vpicYYYY_MM or vX.Y.Z-vpicYYYY_MM.N with N from 2, got: $TAG" >&2
     exit 1
 fi
 

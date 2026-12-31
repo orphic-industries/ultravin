@@ -161,6 +161,20 @@ def models() -> list[dict[str, Any]]:
     The first call scans the decode patterns once; later calls reuse the scan.
     """
 
+def model_bodies() -> list[dict[str, Any]]:
+    """Every body vPIC allows each model in each span of model years.
+
+    One row per model, body and span, sorted in that order. Keys: ``model_id``,
+    ``body_id`` (a ``bodystyle`` id) and ``years``, a ``(first, last)`` tuple
+    whose ``last`` is ``None`` for an open span. A body is possible in a year
+    when one VIN could decode to both the model and the body in it, through
+    the VIN schemas a WMI has in force then, an engine model or a vehicle spec.
+    A ``body_id`` of ``None`` means vPIC gives some of those vehicles no body:
+    a model pattern meets no Body Class pattern, or its keys, a body row's keys
+    or a body id can't be read. The first call scans the decode patterns once; later calls reuse
+    the scan.
+    """
+
 def wmis() -> list[dict[str, Any]]:
     """Every WMI row, sorted by WMI, including rows whose publication date hasn't arrived.
 
