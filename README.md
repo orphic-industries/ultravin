@@ -69,10 +69,10 @@ It runs three workflows:
    month's tag exists.
 
 The release tag and the wheel version both carry the month: tag
-`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. To release
+`v4.0.1-vpic2026_12` holds wheels of version `4.0.1+vpic.2026.12`. To release
 a month again after a code change, set `MONTH_BUILD` in `vpic-release.yaml` to
-the month and a build number from 2: `2026_11.2` publishes tag
-`v4.0.0-vpic2026_11.2` with wheels of version `4.0.0+vpic.2026.11.2`, and the
+the month and a build number from 2: `2026_12.2` publishes tag
+`v4.0.1-vpic2026_12.2` with wheels of version `4.0.1+vpic.2026.12.2`, and the
 month's earlier release stays. The release
 lists each wheel's SHA-256 in its notes and in `SHA256SUMS`.
 `ultravin.provenance()` reports the month inside the wheel.
