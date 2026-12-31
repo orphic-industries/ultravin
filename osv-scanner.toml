@@ -4,10 +4,17 @@
 # that have no fixed version. deny.toml already rules those non-blocking for
 # transitive crates (`unmaintained = "workspace"`), and cargo-deny still fails
 # on a direct one — so the ones listed here are that same policy, spelled per
-# ID because OSV-Scanner cannot filter by class. Every entry expires: when it
+# ID because OSV-Scanner cannot filter by class. An advisory with no fixed
+# version for a Python the tests still cover is listed too, with the reason
+# its code is out of reach. Every entry expires: when it
 # does the scan goes red again and the entry is re-judged, not rubber-stamped.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
 ignoreUntil = 2027-02-26
 reason = "chrono is unmaintained (no fixed version exists). Transitive only, via arrow-array/arrow-cast/parquet; it leaves when arrow drops it."
+
+[[IgnoredVulns]]
+id = "GHSA-9v8h-qqgm-4m35"
+ignoreUntil = 2027-02-26
+reason = "Brotli's decoder inside the pyarrow wheels. The fixed pyarrow 26.0.1 needs Python 3.11, so uv.lock keeps 25.0.1 for the 3.10 test row. pyarrow is a dev dependency, and the tests and benches read only Parquet that ultravin writes, never a stream from outside."
