@@ -64,13 +64,13 @@ env:
   # The upstream release this fork's code is. A month's tag is
   # v<UPSTREAM_VERSION>-vpic<YYYY_MM> and its wheel version
   # <UPSTREAM_VERSION>+vpic.<YYYY>.<MM>. Change it when upstream code is merged.
-  UPSTREAM_VERSION: "4.0.0"
+  UPSTREAM_VERSION: "4.0.1"
   # <YYYY_MM>.<N> releases that month as its build N, from 2: tag
   # v<UPSTREAM_VERSION>-vpic<YYYY_MM>.<N>, wheel version
   # <UPSTREAM_VERSION>+vpic.<YYYY>.<MM>.<N>. Every other month, and this one
   # when it is empty, builds without a number. Set it to release a month again
   # after a code change; a new month needs no change here.
-  MONTH_BUILD: "2026_11.2"
+  MONTH_BUILD: ""
 
 permissions: {}
 
