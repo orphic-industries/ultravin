@@ -64,9 +64,10 @@ oracle onto the new dump, re-freezes `tests/parity_corpus.json`, and gates:
   passing silently.
 
 - **pytest / cargo** — the offline suites. `tests/test_tables.py` reads the
-  new month's tables whole through `ultravin.lookup`, `models` and `wmis`, so a
-  WMI row vPIC holds wrong (a duplicate, a missing manufacturer or vehicle type,
-  an unknown truck type, a VIN schema whose years run backwards) fails here,
+  new month's tables whole through `ultravin.lookup`, `models`, `model_bodies`
+  and `wmis`, so a WMI row vPIC holds wrong (a duplicate, a missing
+  manufacturer or vehicle type, an unknown truck type, a VIN schema whose years
+  run backwards) fails here,
   naming the WMI.
 
 The behavioural cover baked into the artifact is recomputed from the *new* dump
@@ -145,12 +146,20 @@ trim, body class, drive type, both fuel types, electrification level, the GVWR
 band and model year. The gate does not compare the error and correction
 elements.
 
+The gate also checks the wheel's `model_bodies()` against the wheel's own
+decodes. Each VIN that decodes to a model and a body must fall in a row that
+names that model and that body, in a span that holds the VIN's model year. A
+row with no body never holds a decoded body. The gate prints each VIN outside
+`model_bodies()` with its model, body and year, and exits 1.
+
 Each difference prints its VIN, element, field and both answers, and the gate
 exits 1. A VIN that the oracle crashes on is skipped only when
 `scripts/known_problems.json` registers it as an `oracle-crash`. Any other crash
 fails the gate. The gate also fails when it compares no VIN, and when the
-decodes come from this repository instead of the installed wheel. Exit 0 means
-that the gate compared at least one VIN and found no difference.
+decodes come from this repository instead of the installed wheel. It also fails
+when no VIN decodes to a model and a body. Exit 0 means that the gate compared
+at least one VIN, found no difference, and found every decoded model and body
+in `model_bodies()`.
 
 ## A failed statement stops the oracle load
 

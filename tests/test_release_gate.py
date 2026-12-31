@@ -134,14 +134,101 @@ def test_a_registered_oracle_crash_is_skipped() -> None:
     assert report.compared == 1
 
 
-def _stub_wheel(monkeypatch: pytest.MonkeyPatch, cases: list[release_gate.Case], oracle_values: dict[int, str]) -> None:
+def _stub_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+    cases: list[release_gate.Case],
+    oracle_values: dict[int, str],
+    bodies: list[list[Any]] | None = None,
+) -> None:
+    bodies = bodies or []
+
     def wheel_cases(wheel: Path, **_: Any) -> tuple[dict[str, Any], list[release_gate.Case]]:
-        return {"module": "/env/site-packages/ultravin/__init__.py", "version": "0.0.0"}, cases
+        info = {"module": "/env/site-packages/ultravin/__init__.py", "version": "0.0.0", "model_bodies": bodies}
+        return info, cases
 
     monkeypatch.setattr(release_gate, "wheel_cases", wheel_cases)
     monkeypatch.setattr(release_gate.oracle, "connect", lambda batch: contextlib.nullcontext(object()))
     monkeypatch.setattr(release_gate, "check_unmodified", lambda conn: None)
     monkeypatch.setattr(release_gate, "_oracle_decoder", lambda conn: _oracle(oracle_values))
+
+
+# The decoded attribute ids of an Accord (model 1861) Coupe (body 3) in 2003.
+_ACCORD_COUPE_2003 = {28: "1861", 5: "3", 29: "2003"}
+
+
+def _id_case(values: dict[int, str], vin: str = VIN) -> release_gate.Case:
+    elements = [{**_wheel_element(k, v), "attribute_id": v} for k, v in values.items()]
+    return release_gate.Case(vin, "seeded", elements)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [[1861, 3, 1998, 2002], [1861, 3, 2003, 2007]],
+        [[1861, 3, 2003, None]],
+        [[1861, 3, 1990, 2010], [1861, None, 2003, 2003]],
+    ],
+)
+def test_a_decoded_body_in_a_row_of_its_model_and_year_passes(rows: list[list[Any]]) -> None:
+    assert release_gate.check_bodies([_id_case(_ACCORD_COUPE_2003)], rows) == (1, [])
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [[1861, 3, 2004, None]],
+        [[1861, 13, 2003, 2003]],
+        [[1862, 3, 2003, 2003]],
+        # A row with no body never holds a decoded body.
+        [[1861, None, 2003, 2003]],
+    ],
+)
+def test_a_decoded_body_outside_model_bodies_fails(rows: list[list[Any]]) -> None:
+    checked, outside = release_gate.check_bodies([_id_case(_ACCORD_COUPE_2003)], rows)
+
+    assert checked == 1
+    assert outside == [release_gate.Uncovered(VIN, "seeded", 1861, 3, 2003)]
+    assert outside[0].line() == f"{VIN} (seeded) model 1861 body 3 in 2003: not in model_bodies()"
+
+
+def test_a_vin_without_a_model_or_a_body_is_not_checked() -> None:
+    cases = [_id_case({28: "1861", 29: "2003"}), _id_case({5: "3", 29: "2003"}), _case(_VALUES)]
+
+    assert release_gate.check_bodies(cases, []) == (0, [])
+
+
+def test_a_decode_with_no_model_year_takes_any_span() -> None:
+    assert release_gate.check_bodies([_id_case({28: "1861", 5: "3"})], [[1861, 3, 1990, 1991]]) == (1, [])
+
+
+def test_main_exits_1_and_prints_a_body_outside_model_bodies(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(monkeypatch, [_id_case(_ACCORD_COUPE_2003)], _ACCORD_COUPE_2003, bodies=[[1861, 13, 2003, 2003]])
+
+    assert release_gate.main([wheel]) == 1
+    out = capsys.readouterr()
+    assert out.out == f"{VIN} (seeded) model 1861 body 3 in 2003: not in model_bodies()\n"
+    assert "1 of 1 decoded model, body and year(s) outside 1 model_bodies() rows" in out.err
+
+
+def test_main_exits_0_with_the_decoded_body_in_model_bodies(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(monkeypatch, [_id_case(_ACCORD_COUPE_2003)], _ACCORD_COUPE_2003, bodies=[[1861, 3, 2003, 2003]])
+
+    assert release_gate.main([wheel]) == 0
+    assert "0 of 1 decoded model, body and year(s)" in capsys.readouterr().err
+
+
+def test_main_exits_1_when_no_vin_decodes_to_a_model_and_a_body(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(monkeypatch, [_case(_VALUES)], _VALUES, bodies=[[1861, 3, 2003, 2003]])
+
+    assert release_gate.main([wheel]) == 1
+    assert "no VIN decoded to a model and a body" in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -154,7 +241,12 @@ def wheel(tmp_path: Path) -> str:
 def test_main_exits_0_with_no_difference(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
 ) -> None:
-    _stub_wheel(monkeypatch, [_case(_VALUES)], _VALUES)
+    _stub_wheel(
+        monkeypatch,
+        [_id_case(_ACCORD_COUPE_2003)],
+        _ACCORD_COUPE_2003,
+        bodies=[[1861, 3, 2003, 2003]],
+    )
 
     assert release_gate.main([wheel]) == 0
     assert capsys.readouterr().out == ""

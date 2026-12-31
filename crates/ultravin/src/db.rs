@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use crate::cover::KeyBox;
 use crate::hash::IntMap;
 use crate::matcher::PatternIndex;
 use crate::tables::{check_header, validate_body};
@@ -171,6 +172,9 @@ pub struct Db {
     /// Model id -> vehicle type ids, from one pattern-table scan on the first
     /// [`Db::models`] call.
     model_vehicle_types: OnceLock<IntMap<i32, Box<[i32]>>>,
+    /// Every model's possible bodies, from one pass over the pattern table on
+    /// the first [`Db::model_bodies`] call.
+    model_bodies: OnceLock<Box<[ModelBody]>>,
 }
 
 /// One row of [`Db::models`].
@@ -184,6 +188,19 @@ pub struct ModelRecord<'a> {
     /// The vehicle types the decode patterns give the model, sorted; empty
     /// when no pattern names it.
     pub vehicle_type_ids: &'a [i32],
+}
+
+/// One row of [`Db::model_bodies`]: a body vPIC allows a model in a span of
+/// model years.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModelBody {
+    pub model_id: i32,
+    /// The `bodystyle` id. `None`: vPIC gives some of these vehicles no
+    /// body, or names one this reader can't tell.
+    pub body_id: Option<i32>,
+    /// `(first, last)`, merged by [`merge_year_spans`]; `None` ends an open
+    /// span.
+    pub years: YearSpan,
 }
 
 /// What `wmi.trucktypeid` says about a WMI's trucks.
@@ -250,6 +267,57 @@ pub fn merge_year_spans(
         }
     }
     Ok(merged)
+}
+
+/// One body row of a VIN schema, for [`Db::model_bodies`].
+struct BodyKeys {
+    body: Option<i32>,
+    /// A Body Class pattern with a body id and keys this reader can read: one
+    /// that overlaps a model pattern shows that vPIC gives those VINs a body.
+    names_body: bool,
+    /// `None`: the keys can't be read, so the row might match any VIN.
+    keys: Option<KeyBox>,
+}
+
+/// A VIN schema's Model patterns and body rows, for [`Db::model_bodies`].
+#[derive(Default)]
+struct SchemaBodyKeys {
+    /// `(model, keys)`; `None` keys can't be read.
+    models: Vec<(i32, Option<KeyBox>)>,
+    bodies: Vec<BodyKeys>,
+}
+
+/// Whether a link from `from` to `to` (`None`: no end) covers every year of
+/// `first..=last`.
+fn in_force(from: i32, to: Option<i32>, first: i32, last: Option<i32>) -> bool {
+    from <= first
+        && match (to, last) {
+            (None, _) => true,
+            (Some(to), Some(last)) => last <= to,
+            (Some(_), None) => false,
+        }
+}
+
+/// The spans of years cut at every `(schema, from, to)` link's edges, each
+/// with at least one link in force through all of it.
+fn year_segments(links: &[(i32, i32, Option<i32>)]) -> Vec<YearSpan> {
+    let mut edges: Vec<i32> = links
+        .iter()
+        .flat_map(|&(_, from, to)| [Some(from), to.map(|to| to.saturating_add(1))])
+        .flatten()
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+        .iter()
+        .enumerate()
+        .map(|(i, &first)| (first, edges.get(i + 1).map(|&next| next - 1)))
+        .filter(|&(first, last)| {
+            links
+                .iter()
+                .any(|&(_, from, to)| in_force(from, to, first, last))
+        })
+        .collect()
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -348,6 +416,7 @@ impl Db {
             pattern_lookups: std::sync::atomic::AtomicU32::new(0),
             pattern_ranges: OnceLock::new(),
             model_vehicle_types: OnceLock::new(),
+            model_bodies: OnceLock::new(),
         }
     }
 
@@ -956,7 +1025,7 @@ impl Db {
                 let Some(vts) = schema_types.get(&p.vinschemaid.to_native()) else {
                     continue;
                 };
-                if let Ok(model) = self.s(p.attributeid.to_native()).trim().parse::<i32>() {
+                if let Some(model) = self.int_attr(p.attributeid.to_native()) {
                     types.entry(model).or_default().extend_from_slice(vts);
                 }
             }
@@ -969,6 +1038,249 @@ impl Db {
                 })
                 .collect()
         })
+    }
+
+    /// Every body vPIC allows each model in each span of model years, sorted
+    /// by model, body and first year.
+    ///
+    /// A body is possible in a year when one VIN could decode to both the
+    /// model and the body in it. For each WMI and span of years, this takes
+    /// every VIN schema in force (leaving out the ones decoding skips), and
+    /// joins each Model (element 28) pattern to each Body Class (element 5)
+    /// pattern that one VIN can match, whichever schema each sits in and
+    /// whichever row would win. An engine model's body joins through the
+    /// Engine Model (element 18) pattern that names it, and a vehicle spec
+    /// gives its body to its models in its years.
+    ///
+    /// `body_id` is `None` where a model pattern overlaps no Body Class
+    /// pattern, where its keys or the keys of a body row beside it can't be
+    /// read, and where it meets a body id that can't be read: a doubt lists a
+    /// body or reads as unknown, never as impossible. A model pattern whose
+    /// bodies come from engine models or vehicle specs alone also gets a
+    /// `None` row. A model pattern that overlaps some Body Class pattern gets
+    /// none, even where some of its VINs match no body pattern: a manufacturer
+    /// leaves unused characters of a position unmapped, and those VINs aren't
+    /// vehicles. Built on the first call.
+    pub fn model_bodies(&self) -> &[ModelBody] {
+        self.model_bodies
+            .get_or_init(|| self.find_model_bodies().into_boxed_slice())
+    }
+
+    fn find_model_bodies(&self) -> Vec<ModelBody> {
+        use crate::cover::{intersect, meets, vin_box};
+
+        let schema_keys = self.schema_body_keys();
+        let mut found: std::collections::HashMap<(i32, Option<i32>), Vec<YearSpan>> =
+            std::collections::HashMap::new();
+        let mut pairs: Vec<(i32, Option<i32>)> = Vec::new();
+        for w in self.wmis() {
+            let wmi = self.s(w.wmi.to_native());
+            let links: Vec<(i32, i32, Option<i32>)> = self
+                .wmi_vinschema_for(w.id.to_native())
+                .iter()
+                .map(|l| {
+                    (
+                        l.vinschemaid.to_native(),
+                        l.yearfrom.to_native(),
+                        crate::opt_i32(l.yearto.to_native()),
+                    )
+                })
+                .filter(|&(sid, _, _)| self.vinschema_by_id(sid).is_some_and(|s| !s.tobeqced))
+                .collect();
+            for (first, last) in year_segments(&links) {
+                let mut live: Vec<i32> = links
+                    .iter()
+                    .filter(|&&(_, from, to)| in_force(from, to, first, last))
+                    .map(|&(sid, _, _)| sid)
+                    .collect();
+                live.sort_unstable();
+                live.dedup();
+                let frame = vin_box(wmi);
+                // Each body row in force, cut to this WMI's VINs in these years;
+                // a row no such VIN matches drops out.
+                let bodies: Vec<&BodyKeys> = live
+                    .iter()
+                    .filter_map(|sid| schema_keys.get(sid))
+                    .flat_map(|k| &k.bodies)
+                    .collect();
+                let bodies: Vec<(Option<i32>, Option<KeyBox>, bool)> = bodies
+                    .into_iter()
+                    .filter_map(|b| match &b.keys {
+                        Some(k) => {
+                            let k = intersect(k, &frame);
+                            (!k.contains(&0)).then_some((b.body, Some(k), b.names_body))
+                        }
+                        None => Some((b.body, None, false)),
+                    })
+                    .collect();
+                pairs.clear();
+                for (model, model_keys) in live
+                    .iter()
+                    .filter_map(|sid| schema_keys.get(sid))
+                    .flat_map(|k| &k.models)
+                {
+                    let target = match model_keys {
+                        Some(k) => {
+                            let t = intersect(k, &frame);
+                            if t.contains(&0) {
+                                continue;
+                            }
+                            Some(t)
+                        }
+                        None => None,
+                    };
+                    // A body row whose keys can't be read might meet the
+                    // model, so it lists its body and reads as unknown.
+                    let mut named = false;
+                    let mut unknown = target.is_none();
+                    for (body, body_keys, names_body) in &bodies {
+                        let hit = match (&target, body_keys) {
+                            (Some(t), Some(k)) => meets(t, k),
+                            _ => true,
+                        };
+                        if hit {
+                            pairs.push((*model, *body));
+                            named |= *names_body;
+                            unknown |= body_keys.is_none();
+                        }
+                    }
+                    if unknown || !named {
+                        pairs.push((*model, None));
+                    }
+                }
+                pairs.sort_unstable();
+                pairs.dedup();
+                for &pair in &pairs {
+                    found.entry(pair).or_default().push((first, last));
+                }
+            }
+        }
+
+        // A model's own years, which a vehicle spec's body can't widen.
+        let mut model_years: IntMap<i32, Vec<YearSpan>> = IntMap::default();
+        for (&(model, _), spans) in &found {
+            model_years
+                .entry(model)
+                .or_default()
+                .extend_from_slice(spans);
+        }
+        for spans in model_years.values_mut() {
+            *spans = merge_year_spans(spans.drain(..)).expect("segments run forwards");
+        }
+        for (model, body, years) in self.spec_bodies() {
+            let Some(spans) = model_years.get(&model) else {
+                continue;
+            };
+            let entry = found.entry((model, body)).or_default();
+            match years {
+                None => entry.extend_from_slice(spans),
+                Some(years) => entry.extend(
+                    years
+                        .into_iter()
+                        .filter(|&y| {
+                            spans
+                                .iter()
+                                .any(|&(a, b)| a <= y && b.is_none_or(|b| y <= b))
+                        })
+                        .map(|y| (y, Some(y))),
+                ),
+            }
+        }
+
+        let mut out: Vec<ModelBody> = Vec::new();
+        for ((model_id, body_id), spans) in found {
+            let merged = merge_year_spans(spans).expect("segments and spec years run forwards");
+            out.extend(merged.into_iter().map(|years| ModelBody {
+                model_id,
+                body_id,
+                years,
+            }));
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The arena string `attr` as an id, when it holds a number.
+    fn int_attr(&self, attr: u32) -> Option<i32> {
+        self.s(attr).trim().parse::<i32>().ok()
+    }
+
+    /// Each VIN schema's Model rows and body rows, keyed by schema id.
+    fn schema_body_keys(&self) -> IntMap<i32, SchemaBodyKeys> {
+        use crate::cover::key_box;
+
+        let mut out: IntMap<i32, SchemaBodyKeys> = IntMap::default();
+        for p in self.patterns() {
+            let element = p.elementid.to_native();
+            if !matches!(element, 5 | 18 | 28) {
+                continue;
+            }
+            let keys = key_box(self.s(p.keys.to_native()));
+            let attr = p.attributeid.to_native();
+            let schema = out.entry(p.vinschemaid.to_native()).or_default();
+            match element {
+                28 => {
+                    if let Some(model) = self.int_attr(attr) {
+                        schema.models.push((model, keys));
+                    }
+                }
+                5 => {
+                    let body = self.int_attr(attr);
+                    schema.bodies.push(BodyKeys {
+                        body,
+                        names_body: body.is_some() && keys.is_some(),
+                        keys,
+                    });
+                }
+                _ => {
+                    let name = self.s(attr).trim().to_ascii_lowercase();
+                    let Some(engine) = self.enginemodel_by_norm(&name) else {
+                        continue;
+                    };
+                    for child in self.enginemodelpatterns_for(engine.id.to_native()) {
+                        if child.elementid.to_native() == 5 {
+                            schema.bodies.push(BodyKeys {
+                                body: self.int_attr(child.attributeid.to_native()),
+                                names_body: false,
+                                keys,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `(model, body, years)` for each body a vehicle spec states, past the
+    /// schemas decoding skips; `None` years when the spec names none, so it
+    /// holds in every year.
+    fn spec_bodies(&self) -> Vec<(i32, Option<i32>, Option<Vec<i32>>)> {
+        let mut out = Vec::new();
+        for schema in self.vspecschemas() {
+            if schema.tobeqced {
+                continue;
+            }
+            let id = schema.id.to_native();
+            for sp in self.vspecschemapatterns_for(id) {
+                for p in self.vspecpatterns_for(sp.id.to_native()) {
+                    if p.iskey || p.elementid.to_native() != 5 {
+                        continue;
+                    }
+                    let body = self.int_attr(p.attributeid.to_native());
+                    let years: Vec<i32> = self
+                        .vspecschema_years_for(id)
+                        .iter()
+                        .map(|y| y.year.to_native())
+                        .collect();
+                    let years = (!years.is_empty()).then_some(years);
+                    for m in self.vspecschema_models_for(id) {
+                        out.push((m.modelid.to_native(), body, years.clone()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every WMI row, sorted by WMI, with its maker, vehicle type, truck type
@@ -2437,5 +2749,223 @@ mod listing_tests {
                 vehicle_type_ids: &[2, 3],
             }]
         );
+    }
+
+    /// Add `text` to the arena and return its string id.
+    fn intern(data: &mut VpicData, text: &str) -> u32 {
+        data.arena_bytes.extend_from_slice(text.as_bytes());
+        data.arena_offsets.push(data.arena_bytes.len() as u32);
+        (data.arena_offsets.len() - 2) as u32
+    }
+
+    /// The fleet with patterns for [`Db::model_bodies`]. ABC files schema 900
+    /// from 2001, 901 for 1981-1992, 902 for 1993-1995 and 905, which decoding
+    /// skips, for 1981-1992; ABD files 903 for 1990-1999 and 904 for 1995-1999.
+    fn bodies_fleet() -> VpicData {
+        use crate::tables::{
+            EngineModel, EngineModelPattern, VSpecPattern, VSpecSchema, VSpecSchemaModel,
+            VSpecSchemaPattern, VSpecSchemaYear, VinSchema,
+        };
+        let mut data = fleet();
+        data.wmi_vinschema = vec![
+            link(1, 10, 900, 2001, NULL_I32),
+            link(2, 10, 901, 1981, 1992),
+            link(3, 10, 902, 1993, 1995),
+            link(5, 10, 905, 1981, 1992),
+            link(4, 11, 903, 1990, 1999),
+            link(6, 11, 904, 1995, 1999),
+        ];
+        data.vinschema = [900, 901, 902, 903, 904, 905]
+            .into_iter()
+            .map(|id| VinSchema {
+                id,
+                tobeqced: id == 905,
+            })
+            .collect();
+        // (schema, element, keys, attribute)
+        let rows: [(i32, i32, &str, &str); 11] = [
+            // A model and an engine model that states body 9.
+            (900, 28, "Z", "102"),
+            (900, 18, "Z", "V8X"),
+            // Model 100 and body 2 overlap at "A"; body 3 needs "C" there.
+            // Body 13's class never closes, so it might match any VIN.
+            (901, 28, "A****", "100"),
+            (901, 5, "[AB]", "2"),
+            (901, 5, "C", "3"),
+            (901, 5, "[AB", "13"),
+            // A reversed range: model 103's keys can't be read.
+            (902, 28, "[C-A]", "103"),
+            (902, 5, "*", "5"),
+            // Model 101 has no body in 903, but body 7 in 904 from 1995.
+            (903, 28, "*B", "101"),
+            (904, 5, "*", "7"),
+            (905, 28, "A", "104"),
+        ];
+        data.pattern = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(vinschemaid, elementid, keys, attr))| {
+                let keys = intern(&mut data, keys);
+                let attributeid = intern(&mut data, attr);
+                Pattern {
+                    id: i as i32 + 1,
+                    vinschemaid,
+                    keys,
+                    keys_regex: keys,
+                    elementid,
+                    attributeid,
+                    createdon_key: 0,
+                    specificity: 0,
+                    has_bracket: rows[i].2.contains('['),
+                }
+            })
+            .collect();
+        data.pattern.sort_by_key(|p| (p.vinschemaid, p.id));
+        let name = intern(&mut data, "V8X");
+        data.enginemodel = vec![EngineModel { id: 50, name }];
+        let nine = intern(&mut data, "9");
+        data.enginemodelpattern = vec![EngineModelPattern {
+            id: 1,
+            enginemodelid: 50,
+            elementid: 5,
+            attributeid: nine,
+            createdon_key: 0,
+        }];
+        // Spec 70 gives model 101 body 11 in 1996 and 2005, spec 71 gives
+        // model 100 body 12 in every year, and spec 72 is one decoding skips.
+        data.vspecschema = [70, 71, 72]
+            .into_iter()
+            .map(|id| VSpecSchema {
+                id,
+                makeid: 460,
+                vehicletypeid: 3,
+                tobeqced: id == 72,
+            })
+            .collect();
+        data.vspecschemapattern = [70, 71, 72]
+            .into_iter()
+            .map(|id| VSpecSchemaPattern {
+                id: id + 100,
+                schemaid: id,
+            })
+            .collect();
+        let mut spec_body = |id: i32, body: &str| VSpecPattern {
+            id,
+            vspecschemapatternid: id + 100,
+            iskey: false,
+            elementid: 5,
+            attributeid: intern(&mut data, body),
+            changedon_key: 0,
+        };
+        let spec_patterns = vec![
+            spec_body(70, "11"),
+            spec_body(71, "12"),
+            spec_body(72, "14"),
+        ];
+        data.vspecpattern = spec_patterns;
+        data.vspecschemamodel = vec![
+            VSpecSchemaModel {
+                schemaid: 70,
+                modelid: 101,
+            },
+            VSpecSchemaModel {
+                schemaid: 71,
+                modelid: 100,
+            },
+            VSpecSchemaModel {
+                schemaid: 72,
+                modelid: 100,
+            },
+        ];
+        data.vspecschemayear = vec![
+            VSpecSchemaYear {
+                schemaid: 70,
+                year: 1996,
+            },
+            VSpecSchemaYear {
+                schemaid: 70,
+                year: 2005,
+            },
+        ];
+        data
+    }
+
+    #[test]
+    fn model_bodies_join_each_model_to_the_bodies_one_vin_can_meet() {
+        let db = load(bodies_fleet());
+        let row = |model_id, body_id, years| ModelBody {
+            model_id,
+            body_id,
+            years,
+        };
+        assert_eq!(
+            db.model_bodies(),
+            [
+                // Body 3 can't share a VIN with model 100. Body 13's keys
+                // can't be read, so model 100 is unknown too. Body 12 is spec
+                // 71's, in model 100's years; spec 72 is skipped.
+                row(100, None, (1981, Some(1992))),
+                row(100, Some(2), (1981, Some(1992))),
+                row(100, Some(12), (1981, Some(1992))),
+                row(100, Some(13), (1981, Some(1992))),
+                // Before 1995 no body pattern is in force beside model 101.
+                // Spec 70's 2005 is outside the model's years.
+                row(101, None, (1990, Some(1994))),
+                row(101, Some(7), (1995, Some(1999))),
+                row(101, Some(11), (1996, Some(1996))),
+                // An engine model's body gives no body pattern, so `None` too.
+                row(102, None, (2001, None)),
+                row(102, Some(9), (2001, None)),
+                // Keys this reader can't read meet every body and read as unknown.
+                row(103, None, (1993, Some(1995))),
+                row(103, Some(5), (1993, Some(1995))),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_bodies_merge_the_spans_of_several_wmis() {
+        let mut data = bodies_fleet();
+        // ABD files schema 901 too, from 1993 to 1999: model 100 and body 2 then
+        // run on from ABC's 1981-1992, and body 7 from ABD's schema 904 joins
+        // model 100 from 1995.
+        data.wmi_vinschema.push(link(7, 11, 901, 1993, 1999));
+        data.wmi_vinschema.sort_by_key(|l| (l.wmiid, l.id));
+        let db = load(data);
+        let model_100: Vec<(Option<i32>, YearSpan)> = db
+            .model_bodies()
+            .iter()
+            .filter(|r| r.model_id == 100)
+            .map(|r| (r.body_id, r.years))
+            .collect();
+        assert_eq!(
+            model_100,
+            [
+                (None, (1981, Some(1999))),
+                (Some(2), (1981, Some(1999))),
+                (Some(7), (1995, Some(1999))),
+                (Some(12), (1981, Some(1999))),
+                (Some(13), (1981, Some(1999))),
+            ]
+        );
+    }
+
+    #[test]
+    fn year_segments_cut_at_every_edge_and_keep_open_ends() {
+        let links = [
+            (1, 1981, Some(1992)),
+            (2, 1990, None),
+            (3, 2001, Some(2000)),
+        ];
+        assert_eq!(
+            year_segments(&links),
+            [
+                (1981, Some(1989)),
+                (1990, Some(1992)),
+                (1993, Some(2000)),
+                (2001, None)
+            ]
+        );
+        assert_eq!(year_segments(&[]), []);
     }
 }

@@ -15,8 +15,12 @@ The workspace `Cargo.toml` permanently says `0.0.0`.
 `.github/stamp-version.sh <tag>` writes a tag's version into `Cargo.toml` and
 `Cargo.lock` before a build, so the wheel, the sdist, and `ultravin.__version__`
 all carry it. Tag `vX.Y.Z` stamps `X.Y.Z`. A month tag, `vX.Y.Z-vpicYYYY_MM`,
-stamps `X.Y.Z+vpic.YYYY.MM`. In a month tag, `X.Y.Z` is `UPSTREAM_VERSION` in
-`vpic-release.yaml`. It names the upstream release the fork's code holds. There
+stamps `X.Y.Z+vpic.YYYY.MM`. A month's second or later build adds its number,
+from 2: `vX.Y.Z-vpicYYYY_MM.N` stamps `X.Y.Z+vpic.YYYY.MM.N`. In a month tag,
+`X.Y.Z` is `UPSTREAM_VERSION` in `vpic-release.yaml`. It names the upstream
+release the fork's code holds. `MONTH_BUILD` in the same file names the month
+and build number to release, such as `2026_11.2`; every other month builds
+without a number. There
 is no version-bump commit. A build that
 skips the stamp reports `0.0.0`. `vpic-release.yaml` stamps only the wheel
 builds: the importer records the crate version in the artifact, so the data

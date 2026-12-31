@@ -54,7 +54,9 @@ It runs three workflows:
 3. The workflow loads the dump into the Postgres oracle and runs
    `scripts/parity/release_gate.py` on the linux x86_64 wheel. The gate decodes
    VINs the wheel generates from its own data, with the wheel and with NHTSA's
-   unmodified `spvindecode`, and fails on any difference.
+   unmodified `spvindecode`, and fails on any difference. It also fails when a
+   VIN decodes to a model and a body that the wheel's `model_bodies()` doesn't
+   list for the VIN's model year.
 4. If the comparison passes, the workflow pushes `data/vpic-<YYYY_MM>` and opens
    a pull request into `master`. A person reviews and merges it. If the
    organization doesn't allow GitHub Actions to create pull requests, the run
@@ -63,10 +65,14 @@ It runs three workflows:
    the same comparison, and publishes the release. While the pinned month has
    no release, it goes before any newer month NHTSA has posted. A run publishes only from
    `master`, only after the comparison passes, and only when no release of that
-   month exists.
+   month's tag exists.
 
 The release tag and the wheel version both carry the month: tag
-`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. The release
+`v4.0.0-vpic2026_11` holds wheels of version `4.0.0+vpic.2026.11`. To release
+a month again after a code change, set `MONTH_BUILD` in `vpic-release.yaml` to
+the month and a build number from 2: `2026_11.2` publishes tag
+`v4.0.0-vpic2026_11.2` with wheels of version `4.0.0+vpic.2026.11.2`, and the
+month's earlier release stays. The release
 lists each wheel's SHA-256 in its notes and in `SHA256SUMS`.
 `ultravin.provenance()` reports the month inside the wheel.
 
@@ -154,13 +160,15 @@ default's ~41.
 (`element_id`, `group_name`, `data_type`, …). Pin to `element_id` if you need a
 key that survives NHTSA renaming a variable between data releases.
 
-Three functions list vPIC's tables whole from the embedded data, with vPIC's ids:
+Four functions list vPIC's tables whole from the embedded data, with vPIC's ids:
 
 ```python
 ultravin.lookup("make")[0]
 # {'id': 440, 'name': 'Aston Martin'}
 ultravin.models()[0]
 # {'id': 1684, 'name': 'V8 Vantage', 'make_ids': [440], 'vehicle_type_ids': [2]}
+next(r for r in ultravin.model_bodies() if r["model_id"] == 1861)  # Accord
+# {'model_id': 1861, 'body_id': 3, 'years': (1981, 1986)}
 next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
 # {'wmi': '1FT', 'manufacturer_id': 976, 'manufacturer': 'FORD MOTOR COMPANY', 'vehicle_type_id': 3,
 #  'vehicle_type': 'Truck', 'truck_type': None, 'filed_years': [(1981, None)]}
@@ -173,6 +181,13 @@ next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
 - `models()` gives each model the makes `make_model` links it to, and the
   vehicle types of the WMIs whose VIN schemas decode it. Its first call scans
   the decode patterns once.
+- `model_bodies()` lists the bodies vPIC allows each model, one row per model,
+  body (a `bodystyle` id) and span of model years, where a `None` end is open.
+  A body is possible in a year when one VIN could decode to both the model and
+  the body then, through any VIN schema the WMI has in force, an engine model
+  or a vehicle spec. A `body_id` of `None` means vPIC gives some of those
+  vehicles no body: a model pattern meets no Body Class pattern, or a key or a
+  body id can't be read. Its first call scans the decode patterns once.
 - `wmis()` lists every WMI row, including rows whose publication date hasn't
   arrived, which decoding skips. `filed_years` merges the model years of the
   WMI's VIN schemas, and a `None` end is open. It raises `ValueError`, naming

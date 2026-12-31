@@ -16,8 +16,13 @@
 #            a new month found on master: a data/vpic-<month> branch and a pull
 #            request into master, which a person merges; nothing is published
 #   publish  on master only, for the month master's manifest pins, when the
-#            comparison passed and no release of that month exists: a GitHub
-#            release with the three wheels and their SHA-256 sums
+#            comparison passed and no release of that month's tag exists: a
+#            GitHub release with the three wheels and their SHA-256 sums
+#
+# A month's first build is tagged v<UPSTREAM_VERSION>-vpic<YYYY_MM>. A second
+# or later build of the month, for a change to the code, adds its number
+# (MONTH_BUILD below): v4.0.0-vpic2026_11.2. The month's earlier releases stay
+# as they are.
 #
 # A pull request runs every job up to and including compare, and neither opens
 # a pull request nor publishes. Nothing here merges a pull request or uploads to
@@ -60,6 +65,12 @@ env:
   # v<UPSTREAM_VERSION>-vpic<YYYY_MM> and its wheel version
   # <UPSTREAM_VERSION>+vpic.<YYYY>.<MM>. Change it when upstream code is merged.
   UPSTREAM_VERSION: "4.0.0"
+  # <YYYY_MM>.<N> releases that month as its build N, from 2: tag
+  # v<UPSTREAM_VERSION>-vpic<YYYY_MM>.<N>, wheel version
+  # <UPSTREAM_VERSION>+vpic.<YYYY>.<MM>.<N>. Every other month, and this one
+  # when it is empty, builds without a number. Set it to release a month again
+  # after a code change; a new month needs no change here.
+  MONTH_BUILD: "2026_11.2"
 
 permissions: {}
 
@@ -112,7 +123,15 @@ jobs:
         run: |
           set -euo pipefail
           pinned=$(jq -r .month vpic/manifest.json)
-          tag_of() { echo "v${UPSTREAM_VERSION}-vpic$1"; }
+          if [ -n "$MONTH_BUILD" ] && ! [[ "$MONTH_BUILD" =~ ^[0-9]{4}_(0[1-9]|1[0-2])\.([2-9]|[1-9][0-9]+)$ ]]; then
+            echo "::error::MONTH_BUILD must be YYYY_MM.N with N from 2, or empty, got: $MONTH_BUILD"
+            exit 1
+          fi
+          # The month with MONTH_BUILD's number when MONTH_BUILD names it.
+          build_of() {
+            if [ -n "$MONTH_BUILD" ] && [ "${MONTH_BUILD%.*}" = "$1" ]; then echo "$MONTH_BUILD"; else echo "$1"; fi
+          }
+          tag_of() { echo "v${UPSTREAM_VERSION}-vpic$(build_of "$1")"; }
           # true or false; any error but "release not found" stops the run, so an
           # API outage never reads as "not released".
           released_of() {
@@ -146,7 +165,8 @@ jobs:
             month=$FOUND new=true
           fi
           tag=$(tag_of "$month")
-          version="${UPSTREAM_VERSION}+vpic.${month/_/.}"
+          build_name=$(build_of "$month")
+          version="${UPSTREAM_VERSION}+vpic.${build_name/_/.}"
           if [ "$month" = "$pinned" ]; then released=$pinned_released; else released=$(released_of "$month"); fi
 
           # A new month already handed over: an open pull request, or a branch with
