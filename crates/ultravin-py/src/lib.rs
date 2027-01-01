@@ -1441,6 +1441,23 @@ fn model_bodies(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
         .collect()
 }
 
+/// One `{model_id, trims}` dict per model vPIC can decode a trim for, sorted
+/// by model; `trims` is sorted.
+#[pyfunction]
+fn model_trims(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let db = ultravin::Db::embedded();
+    let rows = py.detach(|| db.model_trims());
+    rows.iter()
+        .map(|r| {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "model_id"), r.model_id)?;
+            let trims: Vec<&str> = r.trims.iter().map(|t| &**t).collect();
+            d.set_item(intern!(py, "trims"), trims)?;
+            Ok(d)
+        })
+        .collect()
+}
+
 /// One dict per WMI row, sorted by WMI, published or not; `ValueError` names
 /// the first row vPIC holds wrong.
 #[pyfunction]
@@ -2682,6 +2699,7 @@ fn _ultravin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lookup, m)?)?;
     m.add_function(wrap_pyfunction!(models, m)?)?;
     m.add_function(wrap_pyfunction!(model_bodies, m)?)?;
+    m.add_function(wrap_pyfunction!(model_trims, m)?)?;
     m.add_function(wrap_pyfunction!(wmis, m)?)?;
     m.add_function(wrap_pyfunction!(generate, m)?)?;
     m.add_function(wrap_pyfunction!(sweep, m)?)?;
