@@ -20,8 +20,14 @@ model and that body in a span holding its model year. A row with no body never
 covers a decoded body. A VIN that decodes without a model or a body isn't
 checked.
 
+It checks the wheel's `model_trims()` the same way: each VIN that decodes to a
+model and a trim has to find that trim, past the spaces around it, in its
+model's list. A VIN that decodes without a model, or with a blank trim or
+`Not Applicable`, isn't checked.
+
 Every difference prints its VIN, element, field and both answers, every VIN
-outside `model_bodies()` prints its model, body and year, and the gate exits 1.
+outside `model_bodies()` prints its model, body and year, every VIN outside
+`model_trims()` prints its model and trim, and the gate exits 1.
 A VIN the oracle crashes on has no answer to compare: it is skipped
 when `scripts/known_problems.json` registers it as an oracle crash, and fails
 the gate otherwise. The gate also exits 1 when it compares no VIN, when no VIN
@@ -69,8 +75,9 @@ GATED: dict[int, str] = {
 # directory nor PYTHONPATH can put this repository's `ultravin` on the path. A
 # `.pth` file still could, so `check_installed` tests where `ultravin` came from.
 # The first line names the module and holds `model_bodies()`, each row as
-# `[model_id, body_id, first, last]`. Each line after it holds one VIN and the
-# gated elements of its `full=True` decode.
+# `[model_id, body_id, first, last]`, and `model_trims()`, each row as
+# `[model_id, trims]`. Each line after it holds one VIN and the gated elements
+# of its `full=True` decode.
 _WHEEL_SIDE = """
 import json, sys
 import ultravin as uv
@@ -84,7 +91,9 @@ kinds = [
     ("generate", uv.generate(args["generate"], seed=args["seed"]) if args["generate"] else []),
 ]
 bodies = [[r["model_id"], r["body_id"], *r["years"]] for r in uv.model_bodies()]
-print(json.dumps({"module": uv.__file__, "version": uv.__version__, "model_bodies": bodies}), flush=True)
+trims = [[r["model_id"], r["trims"]] for r in uv.model_trims()]
+header = {"module": uv.__file__, "version": uv.__version__, "model_bodies": bodies, "model_trims": trims}
+print(json.dumps(header), flush=True)
 seen = set()
 for kind, vins in kinds:
     for vin in vins:
@@ -187,6 +196,46 @@ def check_bodies(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int,
         )
         if not held:
             out.append(Uncovered(case.vin, case.kind, model_id, body_id, year))
+    return checked, out
+
+
+@dataclass(frozen=True)
+class Untrimmed:
+    """A decoded model and trim that `model_trims()` doesn't list."""
+
+    vin: str
+    kind: str
+    model_id: int
+    trim: str
+
+    def line(self) -> str:
+        return f"{self.vin} ({self.kind}) model {self.model_id} trim {self.trim!r}: not in model_trims()"
+
+
+def _trim(case: Case) -> str | None:
+    """The decoded trim past the spaces around it, or `None` when it names none."""
+    for e in case.elements:
+        if e.get("element_id") == 38:
+            trim = str(e.get("value") or "").strip()
+            return trim if trim and trim != "Not Applicable" else None
+    return None
+
+
+def check_trims(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int, list[Untrimmed]]:
+    """How many cases decode to a model and a trim, and those `rows` don't list.
+
+    `rows` are `[model_id, trims]`.
+    """
+    held = {model_id: set(trims) for model_id, trims in rows}
+    checked = 0
+    out: list[Untrimmed] = []
+    for case in cases:
+        model_id, trim = _attribute(case, 28), _trim(case)
+        if model_id is None or trim is None:
+            continue
+        checked += 1
+        if trim not in held.get(model_id, set()):
+            out.append(Untrimmed(case.vin, case.kind, model_id, trim))
     return checked, out
 
 
@@ -434,6 +483,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"outside {len(info['model_bodies'])} model_bodies() rows",
                 file=sys.stderr,
             )
+            with_trim, untrimmed = check_trims(cases, info["model_trims"])
+            for u in untrimmed:
+                print(u.line())
+            print(
+                f"release-gate: {len(untrimmed)} of {with_trim} decoded model and trim(s) "
+                f"outside {len(info['model_trims'])} model_trims() rows",
+                file=sys.stderr,
+            )
             report = compare(cases, _oracle_decoder(conn), ORACLE_CRASH_VINS)
     except GateError as e:
         print(f"release-gate: {e}", file=sys.stderr)
@@ -451,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         print("release-gate: no VIN was compared", file=sys.stderr)
     if with_body == 0:
         print("release-gate: no VIN decoded to a model and a body", file=sys.stderr)
-    return 0 if report.ok and with_body and not outside else 1
+    return 0 if report.ok and with_body and not outside and not untrimmed else 1
 
 
 if __name__ == "__main__":

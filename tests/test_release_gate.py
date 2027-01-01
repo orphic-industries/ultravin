@@ -140,6 +140,7 @@ def _stub_wheel(
     oracle_values: dict[int, str],
     bodies: list[list[Any]] | None = None,
     descriptors: list[str] | None = None,
+    trims: list[list[Any]] | None = None,
 ) -> dict[str, Any]:
     """Stub the wheel and the oracle; the returned dict collects `wheel_cases`' arguments."""
     bodies = bodies or []
@@ -147,7 +148,12 @@ def _stub_wheel(
 
     def wheel_cases(wheel: Path, **kwargs: Any) -> tuple[dict[str, Any], list[release_gate.Case]]:
         called.update(kwargs)
-        info = {"module": "/env/site-packages/ultravin/__init__.py", "version": "0.0.0", "model_bodies": bodies}
+        info = {
+            "module": "/env/site-packages/ultravin/__init__.py",
+            "version": "0.0.0",
+            "model_bodies": bodies,
+            "model_trims": trims or [],
+        }
         return info, cases
 
     monkeypatch.setattr(release_gate, "wheel_cases", wheel_cases)
@@ -236,6 +242,78 @@ def test_main_exits_1_when_no_vin_decodes_to_a_model_and_a_body(
 
     assert release_gate.main([wheel]) == 1
     assert "no VIN decoded to a model and a body" in capsys.readouterr().err
+
+
+# An Accord Coupe in 2003 that decodes to trim EX, and its model_trims() row.
+_ACCORD_EX = {**_ACCORD_COUPE_2003, 38: "EX"}
+_ACCORD_TRIMS = [[1861, ["DX", "EX", "LX"]]]
+
+
+@pytest.mark.parametrize("trim", ["EX", " EX "])
+def test_a_decoded_trim_in_its_models_list_passes(trim: str) -> None:
+    assert release_gate.check_trims([_id_case({**_ACCORD_EX, 38: trim})], _ACCORD_TRIMS) == (1, [])
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [[1861, ["DX", "LX"]]],
+        [[1861, ["ex", "EX Premium"]]],
+        [[1862, ["EX"]]],
+    ],
+)
+def test_a_decoded_trim_outside_model_trims_fails(rows: list[list[Any]]) -> None:
+    checked, outside = release_gate.check_trims([_id_case(_ACCORD_EX)], rows)
+
+    assert checked == 1
+    assert outside == [release_gate.Untrimmed(VIN, "seeded", 1861, "EX")]
+    assert outside[0].line() == f"{VIN} (seeded) model 1861 trim 'EX': not in model_trims()"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        _ACCORD_COUPE_2003,
+        {**_ACCORD_COUPE_2003, 38: "  "},
+        {**_ACCORD_COUPE_2003, 38: "Not Applicable"},
+        {5: "3", 38: "EX"},
+    ],
+)
+def test_a_vin_without_a_model_or_a_trim_is_not_trim_checked(values: dict[int, str]) -> None:
+    assert release_gate.check_trims([_id_case(values)], []) == (0, [])
+
+
+def test_main_exits_1_and_prints_a_trim_outside_model_trims(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(
+        monkeypatch,
+        [_id_case(_ACCORD_EX)],
+        _ACCORD_EX,
+        bodies=[[1861, 3, 2003, 2003]],
+        trims=[[1861, ["DX", "LX"]]],
+    )
+
+    assert release_gate.main([wheel]) == 1
+    out = capsys.readouterr()
+    assert out.out == f"{VIN} (seeded) model 1861 trim 'EX': not in model_trims()\n"
+    assert "1 of 1 decoded model and trim(s) outside 1 model_trims() rows" in out.err
+
+
+def test_main_exits_0_with_the_decoded_trim_in_model_trims(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wheel: str
+) -> None:
+    _stub_wheel(
+        monkeypatch,
+        [_id_case(_ACCORD_EX)],
+        _ACCORD_EX,
+        bodies=[[1861, 3, 2003, 2003]],
+        trims=_ACCORD_TRIMS,
+    )
+
+    assert release_gate.main([wheel]) == 0
+    assert "0 of 1 decoded model and trim(s)" in capsys.readouterr().err
 
 
 @pytest.fixture
