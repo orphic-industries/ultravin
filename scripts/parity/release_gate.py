@@ -21,9 +21,9 @@ covers a decoded body. A VIN that decodes without a model or a body isn't
 checked.
 
 It checks the wheel's `model_trims()` the same way: each VIN that decodes to a
-model and a trim has to find that trim, past the spaces around it, in its
-model's list. A VIN that decodes without a model, or with a blank trim or
-`Not Applicable`, isn't checked.
+model, a trim and a model year has to find that trim in its model's list,
+spelled as `Db::model_trims` lists it. A VIN that decodes without a model or
+a model year, or with a blank trim or `Not Applicable`, isn't checked.
 
 Every difference prints its VIN, element, field and both answers, every VIN
 outside `model_bodies()` prints its model, body and year, every VIN outside
@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -200,7 +201,7 @@ def check_bodies(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int,
 
 
 @dataclass(frozen=True)
-class Untrimmed:
+class UnlistedTrim:
     """A decoded model and trim that `model_trims()` doesn't list."""
 
     vin: str
@@ -212,30 +213,49 @@ class Untrimmed:
         return f"{self.vin} ({self.kind}) model {self.model_id} trim {self.trim!r}: not in model_trims()"
 
 
+# Rust's `char::is_whitespace`, which `trim_text` in `db.rs` strips. Python's
+# `str.strip()` also strips U+001C-U+001F.
+_RUST_WHITESPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def trim_of(value: str) -> str | None:
+    """`value` as `Db::model_trims` lists a trim, or `None` when it names none.
+
+    Each tab, CR and LF becomes a space, as the decoder puts them out, and the
+    spaces around it go. A blank and `Not Applicable` in any case name no trim.
+    """
+    trim = re.sub("[\t\r\n]", " ", value).strip(_RUST_WHITESPACE)
+    return trim if trim and trim.lower() != "not applicable" else None
+
+
 def _trim(case: Case) -> str | None:
-    """The decoded trim past the spaces around it, or `None` when it names none."""
+    """The decoded trim as `Db::model_trims` lists it, or `None` when it names none."""
     for e in case.elements:
         if e.get("element_id") == 38:
-            trim = str(e.get("value") or "").strip()
-            return trim if trim and trim != "Not Applicable" else None
+            return trim_of(str(e.get("value") or ""))
     return None
 
 
-def check_trims(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int, list[Untrimmed]]:
-    """How many cases decode to a model and a trim, and those `rows` don't list.
+def check_trims(cases: Iterable[Case], rows: Iterable[list[Any]]) -> tuple[int, list[UnlistedTrim]]:
+    """How many cases decode to a model, a trim and a model year, and those `rows` don't list.
 
-    `rows` are `[model_id, trims]`.
+    `rows` are `[model_id, trims]`. `Db::model_trims` joins a model to a trim
+    only through the VIN schemas in force in one span of years. A VIN with no
+    model year decodes through all of its WMI's schemas at once, so it isn't
+    checked.
     """
     held = {model_id: set(trims) for model_id, trims in rows}
     checked = 0
-    out: list[Untrimmed] = []
+    out: list[UnlistedTrim] = []
     for case in cases:
         model_id, trim = _attribute(case, 28), _trim(case)
-        if model_id is None or trim is None:
+        if model_id is None or trim is None or _attribute(case, 29) is None:
             continue
         checked += 1
         if trim not in held.get(model_id, set()):
-            out.append(Untrimmed(case.vin, case.kind, model_id, trim))
+            out.append(UnlistedTrim(case.vin, case.kind, model_id, trim))
     return checked, out
 
 
@@ -483,11 +503,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"outside {len(info['model_bodies'])} model_bodies() rows",
                 file=sys.stderr,
             )
-            with_trim, untrimmed = check_trims(cases, info["model_trims"])
-            for u in untrimmed:
+            with_trim, unlisted = check_trims(cases, info["model_trims"])
+            for u in unlisted:
                 print(u.line())
             print(
-                f"release-gate: {len(untrimmed)} of {with_trim} decoded model and trim(s) "
+                f"release-gate: {len(unlisted)} of {with_trim} decoded model and trim(s) "
                 f"outside {len(info['model_trims'])} model_trims() rows",
                 file=sys.stderr,
             )
@@ -508,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
         print("release-gate: no VIN was compared", file=sys.stderr)
     if with_body == 0:
         print("release-gate: no VIN decoded to a model and a body", file=sys.stderr)
-    return 0 if report.ok and with_body and not outside and not untrimmed else 1
+    return 0 if report.ok and with_body and not outside and not unlisted else 1
 
 
 if __name__ == "__main__":

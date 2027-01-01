@@ -249,7 +249,7 @@ _ACCORD_EX = {**_ACCORD_COUPE_2003, 38: "EX"}
 _ACCORD_TRIMS = [[1861, ["DX", "EX", "LX"]]]
 
 
-@pytest.mark.parametrize("trim", ["EX", " EX "])
+@pytest.mark.parametrize("trim", ["EX", " EX ", "EX\r\n"])
 def test_a_decoded_trim_in_its_models_list_passes(trim: str) -> None:
     assert release_gate.check_trims([_id_case({**_ACCORD_EX, 38: trim})], _ACCORD_TRIMS) == (1, [])
 
@@ -267,7 +267,7 @@ def test_a_decoded_trim_outside_model_trims_fails(rows: list[list[Any]]) -> None
     checked, outside = release_gate.check_trims([_id_case(_ACCORD_EX)], rows)
 
     assert checked == 1
-    assert outside == [release_gate.Untrimmed(VIN, "seeded", 1861, "EX")]
+    assert outside == [release_gate.UnlistedTrim(VIN, "seeded", 1861, "EX")]
     assert outside[0].line() == f"{VIN} (seeded) model 1861 trim 'EX': not in model_trims()"
 
 
@@ -277,11 +277,22 @@ def test_a_decoded_trim_outside_model_trims_fails(rows: list[list[Any]]) -> None
         _ACCORD_COUPE_2003,
         {**_ACCORD_COUPE_2003, 38: "  "},
         {**_ACCORD_COUPE_2003, 38: "Not Applicable"},
+        {**_ACCORD_COUPE_2003, 38: "NOT APPLICABLE"},
         {5: "3", 38: "EX"},
+        # With no model year the decode reads every schema of the WMI at once.
+        {28: "1861", 5: "3", 38: "EX"},
     ],
 )
-def test_a_vin_without_a_model_or_a_trim_is_not_trim_checked(values: dict[int, str]) -> None:
+def test_a_vin_without_a_model_a_trim_or_a_year_is_not_trim_checked(values: dict[int, str]) -> None:
     assert release_gate.check_trims([_id_case(values)], []) == (0, [])
+
+
+@pytest.mark.parametrize(
+    ("value", "trim"),
+    [("LX\r\nSport\t", "LX  Sport"), ("\u3000EX\xa0", "EX"), ("\x1cEX", "\x1cEX"), ("not applicable", None)],
+)
+def test_trim_of_reads_a_trim_as_model_trims_lists_it(value: str, trim: str | None) -> None:
+    assert release_gate.trim_of(value) == trim
 
 
 def test_main_exits_1_and_prints_a_trim_outside_model_trims(

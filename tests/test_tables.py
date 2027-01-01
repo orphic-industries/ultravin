@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import ultravin as uv
 
+from scripts.parity import release_gate
+
 MANIFEST = Path(__file__).parent.parent / "vpic" / "manifest.json"
 VALUE_TABLES = (
     "bodystyle",
@@ -185,8 +187,8 @@ def test_model_trims_hold_every_trim_a_cover_vin_decodes() -> None:
         elements = {e["element_id"]: e for e in uv.decode(vin, full=True)["elements"]}
         if 28 not in elements or 38 not in elements:
             continue
-        trim = elements[38]["value"].strip()
-        if not trim or trim == "Not Applicable":
+        trim = release_gate.trim_of(elements[38]["value"])
+        if trim is None:
             continue
         decoded += 1
         model_id = int(elements[28]["attribute_id"])

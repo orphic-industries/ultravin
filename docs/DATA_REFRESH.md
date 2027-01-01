@@ -156,10 +156,11 @@ row with no body never holds a decoded body. The gate prints each VIN outside
 `model_bodies()` with its model, body and year, and exits 1.
 
 The gate checks the wheel's `model_trims()` the same way. Each VIN that
-decodes to a model and a trim must find that trim, without the spaces around
-it, in the model's list. A blank trim and `Not Applicable` aren't checked. The
-gate prints each VIN outside `model_trims()` with its model and trim, and
-exits 1.
+decodes to a model, a trim and a model year must find that trim in the
+model's list, spelled as `model_trims()` lists it. A VIN with no model year
+isn't checked, because it decodes through every VIN schema of its WMI at
+once. A blank trim and `Not Applicable` aren't checked either. The gate prints
+each VIN outside `model_trims()` with its model and trim, and exits 1.
 
 Each difference prints its VIN, element, field and both answers, and the gate
 exits 1. A VIN that the oracle crashes on is skipped only when
