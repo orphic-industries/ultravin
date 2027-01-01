@@ -213,8 +213,8 @@ pub struct ModelBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelTrims {
     pub model_id: i32,
-    /// Each trim as vPIC spells it, with the spaces around it removed,
-    /// sorted by byte and without repeats.
+    /// Each trim as the decoder puts it out, with the spaces around it
+    /// removed, sorted by byte and without repeats.
     pub trims: Box<[Box<str>]>,
 }
 
@@ -227,11 +227,42 @@ struct SchemaTrimKeys {
     trims: Vec<(u32, Option<KeyBox>)>,
 }
 
-/// `text` as a trim, past the spaces around it, or `None` for a blank and
-/// for `Not Applicable`, which name no trim.
-fn trim_text(text: &str) -> Option<&str> {
-    let t = text.trim();
+/// `text` as the decoder puts it out, each tab, CR and LF a space
+/// (`scrub_value`), past the spaces around it; `None` for a blank and for
+/// `Not Applicable` in any case, which name no trim.
+fn trim_text(text: &str) -> Option<Cow<'_, str>> {
+    let t = match crate::scrub_value(Cow::Borrowed(text)) {
+        Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+        Cow::Owned(s) => Cow::Owned(s.trim().to_owned()),
+    };
     (!t.is_empty() && !t.eq_ignore_ascii_case("Not Applicable")).then_some(t)
+}
+
+/// `keys` cut to the VINs of `frame`: `None` when no such VIN matches them,
+/// `Some(None)` when they can't be read, so they might match any.
+fn cut_to(keys: &Option<KeyBox>, frame: &KeyBox) -> Option<Option<KeyBox>> {
+    match keys {
+        Some(k) => {
+            let k = crate::cover::intersect(k, frame);
+            (!k.contains(&0)).then_some(Some(k))
+        }
+        None => Some(None),
+    }
+}
+
+/// Might one VIN match both? Keys that can't be read might match any VIN.
+fn may_meet(a: &Option<KeyBox>, b: &Option<KeyBox>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => crate::cover::meets(a, b),
+        _ => true,
+    }
+}
+
+/// Does a span of `spans` hold year `y`?
+fn spans_hold(spans: &[YearSpan], y: i32) -> bool {
+    spans
+        .iter()
+        .any(|&(first, last)| first <= y && last.is_none_or(|last| y <= last))
 }
 
 /// What `wmi.trucktypeid` says about a WMI's trucks.
@@ -1100,29 +1131,20 @@ impl Db {
     }
 
     fn find_model_bodies(&self) -> Vec<ModelBody> {
-        use crate::cover::{intersect, meets, vin_box};
-
         let schema_keys = self.schema_body_keys();
         let mut found: std::collections::HashMap<(i32, Option<i32>), Vec<YearSpan>> =
             std::collections::HashMap::new();
         let mut pairs: Vec<(i32, Option<i32>)> = Vec::new();
         self.for_each_live_set(|wmi, (first, last), live| {
-            let frame = vin_box(wmi);
+            let frame = crate::cover::vin_box(wmi);
             // Each body row in force, cut to this WMI's VINs in these years;
             // a row no such VIN matches drops out.
-            let bodies: Vec<&BodyKeys> = live
+            let bodies: Vec<(Option<i32>, Option<KeyBox>, bool)> = live
                 .iter()
                 .filter_map(|sid| schema_keys.get(sid))
                 .flat_map(|k| &k.bodies)
-                .collect();
-            let bodies: Vec<(Option<i32>, Option<KeyBox>, bool)> = bodies
-                .into_iter()
-                .filter_map(|b| match &b.keys {
-                    Some(k) => {
-                        let k = intersect(k, &frame);
-                        (!k.contains(&0)).then_some((b.body, Some(k), b.names_body))
-                    }
-                    None => Some((b.body, None, false)),
+                .filter_map(|b| {
+                    cut_to(&b.keys, &frame).map(|k| (b.body, k, b.names_body && k.is_some()))
                 })
                 .collect();
             pairs.clear();
@@ -1131,26 +1153,15 @@ impl Db {
                 .filter_map(|sid| schema_keys.get(sid))
                 .flat_map(|k| &k.models)
             {
-                let target = match model_keys {
-                    Some(k) => {
-                        let t = intersect(k, &frame);
-                        if t.contains(&0) {
-                            continue;
-                        }
-                        Some(t)
-                    }
-                    None => None,
+                let Some(target) = cut_to(model_keys, &frame) else {
+                    continue;
                 };
                 // A body row whose keys can't be read might meet the
                 // model, so it lists its body and reads as unknown.
                 let mut named = false;
                 let mut unknown = target.is_none();
                 for (body, body_keys, names_body) in &bodies {
-                    let hit = match (&target, body_keys) {
-                        (Some(t), Some(k)) => meets(t, k),
-                        _ => true,
-                    };
-                    if hit {
+                    if may_meet(&target, body_keys) {
                         pairs.push((*model, *body));
                         named |= *names_body;
                         unknown |= body_keys.is_none();
@@ -1178,21 +1189,17 @@ impl Db {
         for spans in model_years.values_mut() {
             *spans = merge_year_spans(spans.drain(..)).expect("segments run forwards");
         }
-        for (model, body, years) in self.spec_bodies() {
+        for (model, attr, years) in self.spec_rows(5) {
             let Some(spans) = model_years.get(&model) else {
                 continue;
             };
-            let entry = found.entry((model, body)).or_default();
+            let entry = found.entry((model, self.int_attr(attr))).or_default();
             match years {
                 None => entry.extend_from_slice(spans),
                 Some(years) => entry.extend(
                     years
                         .into_iter()
-                        .filter(|&y| {
-                            spans
-                                .iter()
-                                .any(|&(a, b)| a <= y && b.is_none_or(|b| y <= b))
-                        })
+                        .filter(|&y| spans_hold(spans, y))
                         .map(|y| (y, Some(y))),
                 ),
             }
@@ -1224,75 +1231,59 @@ impl Db {
     /// they decode. Keys this reader can't read might match any VIN, so they
     /// meet every pattern beside them.
     ///
-    /// A trim is listed as vPIC spells it, case, spaces, hyphens and slashes
-    /// kept, past the spaces around it. A blank trim and `Not Applicable` are
-    /// left out. Built on the first call.
+    /// A trim is listed as the decoder puts it out, case, spaces, hyphens and
+    /// slashes kept, past the spaces around it. A blank trim and `Not
+    /// Applicable` are left out. `DefaultValue` isn't read: a default Trim
+    /// would give every model of a vehicle type that trim, and the release
+    /// gate fails a month whose decodes take one. Built on the first call.
     pub fn model_trims(&self) -> &[ModelTrims] {
         self.model_trims
             .get_or_init(|| self.find_model_trims().into_boxed_slice())
     }
 
     fn find_model_trims(&self) -> Vec<ModelTrims> {
-        use crate::cover::{intersect, meets, vin_box};
-
         let schema_keys = self.schema_trim_keys();
         let mut found: std::collections::HashSet<(i32, u32)> = std::collections::HashSet::new();
         let mut model_years: IntMap<i32, Vec<YearSpan>> = IntMap::default();
         self.for_each_live_set(|wmi, years, live| {
-            let frame = vin_box(wmi);
-            let cut = |keys: &Option<KeyBox>| match keys {
-                Some(k) => {
-                    let k = intersect(k, &frame);
-                    (!k.contains(&0)).then_some(Some(k))
-                }
-                None => Some(None),
-            };
+            let frame = crate::cover::vin_box(wmi);
             let trims: Vec<(u32, Option<KeyBox>)> = live
                 .iter()
                 .filter_map(|sid| schema_keys.get(sid))
                 .flat_map(|k| &k.trims)
-                .filter_map(|(trim, keys)| cut(keys).map(|k| (*trim, k)))
+                .filter_map(|(trim, keys)| cut_to(keys, &frame).map(|k| (*trim, k)))
                 .collect();
             for (model, model_keys) in live
                 .iter()
                 .filter_map(|sid| schema_keys.get(sid))
                 .flat_map(|k| &k.models)
             {
-                let Some(target) = cut(model_keys) else {
+                let Some(target) = cut_to(model_keys, &frame) else {
                     continue;
                 };
                 model_years.entry(*model).or_default().push(years);
                 for (trim, trim_keys) in &trims {
-                    let hit = match (&target, trim_keys) {
-                        (Some(t), Some(k)) => meets(t, k),
-                        _ => true,
-                    };
-                    if hit {
+                    if may_meet(&target, trim_keys) {
                         found.insert((*model, *trim));
                     }
                 }
             }
         });
 
-        let mut out: IntMap<i32, Vec<&str>> = IntMap::default();
+        let mut out: IntMap<i32, Vec<Cow<'_, str>>> = IntMap::default();
         for (model, trim) in found {
             out.entry(model)
                 .or_default()
                 .extend(trim_text(self.s(trim)));
         }
-        for (model, trim, years) in self.spec_trims() {
+        for (model, attr, years) in self.spec_rows(38) {
             let Some(spans) = model_years.get(&model) else {
                 continue;
             };
-            let decodes = years.is_none_or(|years| {
-                years.iter().any(|&y| {
-                    spans
-                        .iter()
-                        .any(|&(a, b)| a <= y && b.is_none_or(|b| y <= b))
-                })
-            });
-            if decodes {
-                out.entry(model).or_default().push(trim);
+            if years.is_none_or(|years| years.iter().any(|&y| spans_hold(spans, y))) {
+                out.entry(model)
+                    .or_default()
+                    .extend(trim_text(self.s(attr)));
             }
         }
         let mut out: Vec<ModelTrims> = out
@@ -1302,7 +1293,7 @@ impl Db {
                 trims.dedup();
                 (!trims.is_empty()).then(|| ModelTrims {
                     model_id,
-                    trims: trims.into_iter().map(Box::from).collect(),
+                    trims: trims.into_iter().map(|t| Box::from(&*t)).collect(),
                 })
             })
             .collect();
@@ -1345,39 +1336,6 @@ impl Db {
                         if child.elementid.to_native() == 38 && trim_text(self.s(trim)).is_some() {
                             schema.trims.push((trim, keys));
                         }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// `(model, trim, years)` for each trim a vehicle spec states, past the
-    /// schemas decoding skips; `None` years when the spec names none, so it
-    /// holds in every year.
-    fn spec_trims(&self) -> Vec<(i32, &str, Option<Vec<i32>>)> {
-        let mut out = Vec::new();
-        for schema in self.vspecschemas() {
-            if schema.tobeqced {
-                continue;
-            }
-            let id = schema.id.to_native();
-            let years: Vec<i32> = self
-                .vspecschema_years_for(id)
-                .iter()
-                .map(|y| y.year.to_native())
-                .collect();
-            let years = (!years.is_empty()).then_some(years);
-            for sp in self.vspecschemapatterns_for(id) {
-                for p in self.vspecpatterns_for(sp.id.to_native()) {
-                    if p.iskey || p.elementid.to_native() != 38 {
-                        continue;
-                    }
-                    let Some(trim) = trim_text(self.s(p.attributeid.to_native())) else {
-                        continue;
-                    };
-                    for m in self.vspecschema_models_for(id) {
-                        out.push((m.modelid.to_native(), trim, years.clone()));
                     }
                 }
             }
@@ -1471,30 +1429,34 @@ impl Db {
         out
     }
 
-    /// `(model, body, years)` for each body a vehicle spec states, past the
-    /// schemas decoding skips; `None` years when the spec names none, so it
-    /// holds in every year.
-    fn spec_bodies(&self) -> Vec<(i32, Option<i32>, Option<Vec<i32>>)> {
+    /// `(model, attribute, years)` for each value of `element` a vehicle spec
+    /// states, the attribute an arena string id, past the schemas decoding
+    /// skips; `None` years when the spec names none, so it holds in every
+    /// year.
+    fn spec_rows(&self, element: i32) -> Vec<(i32, u32, Option<Vec<i32>>)> {
         let mut out = Vec::new();
         for schema in self.vspecschemas() {
             if schema.tobeqced {
                 continue;
             }
             let id = schema.id.to_native();
+            let years: Vec<i32> = self
+                .vspecschema_years_for(id)
+                .iter()
+                .map(|y| y.year.to_native())
+                .collect();
+            let years = (!years.is_empty()).then_some(years);
             for sp in self.vspecschemapatterns_for(id) {
                 for p in self.vspecpatterns_for(sp.id.to_native()) {
-                    if p.iskey || p.elementid.to_native() != 5 {
+                    if p.iskey || p.elementid.to_native() != element {
                         continue;
                     }
-                    let body = self.int_attr(p.attributeid.to_native());
-                    let years: Vec<i32> = self
-                        .vspecschema_years_for(id)
-                        .iter()
-                        .map(|y| y.year.to_native())
-                        .collect();
-                    let years = (!years.is_empty()).then_some(years);
                     for m in self.vspecschema_models_for(id) {
-                        out.push((m.modelid.to_native(), body, years.clone()));
+                        out.push((
+                            m.modelid.to_native(),
+                            p.attributeid.to_native(),
+                            years.clone(),
+                        ));
                     }
                 }
             }
@@ -3340,10 +3302,15 @@ mod listing_tests {
 
     #[test]
     fn model_trims_read_a_trim_past_its_spaces() {
-        assert_eq!(trim_text("  XLE/XLE Premium "), Some("XLE/XLE Premium"));
-        assert_eq!(trim_text("V Series"), Some("V Series"));
+        assert_eq!(
+            trim_text("  XLE/XLE Premium ").as_deref(),
+            Some("XLE/XLE Premium")
+        );
+        assert_eq!(trim_text("V Series").as_deref(), Some("V Series"));
+        // The decoder puts each tab, CR and LF out as a space.
+        assert_eq!(trim_text("LX\r\nSport\t").as_deref(), Some("LX  Sport"));
         assert_eq!(trim_text(" \t"), None);
-        assert_eq!(trim_text("not applicable"), None);
+        assert_eq!(trim_text("NOT APPLICABLE"), None);
     }
 
     #[test]

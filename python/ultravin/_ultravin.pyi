@@ -183,9 +183,9 @@ def model_trims() -> list[dict[str, Any]]:
     ``trims``, a sorted list of strings. A trim is possible for a model when
     one VIN could decode to both, through the VIN schemas a WMI has in force
     in a span of years, an engine model or a vehicle spec. Each trim is
-    spelled as vPIC spells it, case, spaces, hyphens and slashes kept, with
-    the spaces around it removed. A blank trim and ``Not Applicable`` are left
-    out. The first call scans the decode patterns once; later calls reuse the
+    spelled as the decoder puts it out, case, spaces, hyphens and slashes
+    kept, with the spaces around it removed. A blank trim and ``Not
+    Applicable`` are left out. The first call scans the decode patterns once; later calls reuse the
     scan.
     """
 

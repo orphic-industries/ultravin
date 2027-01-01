@@ -196,9 +196,9 @@ next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
   model with a sorted `trims` list. A trim is possible when one VIN could
   decode to both the model and the trim, through any VIN schema the WMI has
   in force in a span of years, an engine model or a vehicle spec. A trim
-  keeps vPIC's spelling (`V`, `V Series` and `V-Series` are three trims),
-  without the spaces around it. A blank trim and `Not Applicable` are left
-  out. Its first call scans the decode patterns once.
+  keeps the decoder's spelling (`V`, `V Series` and `V-Series` are three
+  trims), without the spaces around it. A blank trim and `Not Applicable` are
+  left out. Its first call scans the decode patterns once.
 - `wmis()` lists every WMI row, including rows whose publication date hasn't
   arrived, which decoding skips. `filed_years` merges the model years of the
   WMI's VIN schemas, and a `None` end is open. It raises `ValueError`, naming
