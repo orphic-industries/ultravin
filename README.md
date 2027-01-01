@@ -57,7 +57,8 @@ It runs three workflows:
    NHTSA's `VinDescriptor` table fixes to a model year, with the wheel and with
    NHTSA's unmodified `spvindecode`, and fails on any difference. It also fails when a
    VIN decodes to a model and a body that the wheel's `model_bodies()` doesn't
-   list for the VIN's model year.
+   list for the VIN's model year, and when a VIN decodes to a model and a trim
+   that the wheel's `model_trims()` doesn't list for the model.
 4. If the comparison passes, the workflow pushes `data/vpic-<YYYY_MM>` and opens
    a pull request into `master`. A person reviews and merges it. If the
    organization doesn't allow GitHub Actions to create pull requests, the run
@@ -161,7 +162,7 @@ default's ~41.
 (`element_id`, `group_name`, `data_type`, …). Pin to `element_id` if you need a
 key that survives NHTSA renaming a variable between data releases.
 
-Four functions list vPIC's tables whole from the embedded data, with vPIC's ids:
+Five functions list vPIC's tables whole from the embedded data, with vPIC's ids:
 
 ```python
 ultravin.lookup("make")[0]
@@ -170,6 +171,8 @@ ultravin.models()[0]
 # {'id': 1684, 'name': 'V8 Vantage', 'make_ids': [440], 'vehicle_type_ids': [2]}
 next(r for r in ultravin.model_bodies() if r["model_id"] == 1861)  # Accord
 # {'model_id': 1861, 'body_id': 3, 'years': (1981, 1986)}
+next(r for r in ultravin.model_trims() if r["model_id"] == 1825)["trims"][:3]  # CTS
+# ['Base', 'Eco Luxury Package', 'Luxury']
 next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
 # {'wmi': '1FT', 'manufacturer_id': 976, 'manufacturer': 'FORD MOTOR COMPANY', 'vehicle_type_id': 3,
 #  'vehicle_type': 'Truck', 'truck_type': None, 'filed_years': [(1981, None)]}
@@ -189,6 +192,13 @@ next(w for w in ultravin.wmis() if w["wmi"] == "1FT")
   or a vehicle spec. A `body_id` of `None` means vPIC gives some of those
   vehicles no body: a model pattern meets no Body Class pattern, or a key or a
   body id can't be read. Its first call scans the decode patterns once.
+- `model_trims()` lists the trims vPIC can decode for each model, one row per
+  model with a sorted `trims` list. A trim is possible when one VIN could
+  decode to both the model and the trim, through any VIN schema the WMI has
+  in force in a span of years, an engine model or a vehicle spec. A trim
+  keeps vPIC's spelling (`V`, `V Series` and `V-Series` are three trims),
+  without the spaces around it. A blank trim and `Not Applicable` are left
+  out. Its first call scans the decode patterns once.
 - `wmis()` lists every WMI row, including rows whose publication date hasn't
   arrived, which decoding skips. `filed_years` merges the model years of the
   WMI's VIN schemas, and a `None` end is open. It raises `ValueError`, naming
