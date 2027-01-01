@@ -176,6 +176,19 @@ def model_bodies() -> list[dict[str, Any]]:
     the scan.
     """
 
+def model_trims() -> list[dict[str, Any]]:
+    """Every trim vPIC can decode for each model.
+
+    One row per model that has a trim, sorted by model. Keys: ``model_id`` and
+    ``trims``, a sorted list of strings. A trim is possible for a model when
+    one VIN could decode to both, through the VIN schemas a WMI has in force
+    in a span of years, an engine model or a vehicle spec. Each trim is
+    spelled as vPIC spells it, case, spaces, hyphens and slashes kept, with
+    the spaces around it removed. A blank trim and ``Not Applicable`` are left
+    out. The first call scans the decode patterns once; later calls reuse the
+    scan.
+    """
+
 def wmis() -> list[dict[str, Any]]:
     """Every WMI row, sorted by WMI, including rows whose publication date hasn't arrived.
 
