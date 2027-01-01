@@ -1,4 +1,4 @@
-"""`lookup`, `models`, `model_bodies` and `wmis` list vPIC's tables whole from the embedded artifact.
+"""`lookup`, `models`, `model_bodies`, `model_trims` and `wmis` list vPIC's tables whole from the embedded artifact.
 
 The counts come from `vpic/manifest.json`, which records each table's rows in
 the pinned dump, so a data refresh moves them together. `wmis()` reads every
@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 import ultravin as uv
+
+from scripts.parity import release_gate
 
 MANIFEST = Path(__file__).parent.parent / "vpic" / "manifest.json"
 VALUE_TABLES = (
@@ -149,3 +151,46 @@ def test_model_bodies_give_an_accord_a_coupe_in_2015_and_not_in_2022() -> None:
 
 def test_model_bodies_give_a_2022_tacoma_a_pickup() -> None:
     assert "Pickup" in _bodies_in(_model_id("Toyota", "Tacoma"), 2022)
+
+
+def _trims_of(model_id: int) -> list[str]:
+    return next((row["trims"] for row in uv.model_trims() if row["model_id"] == model_id), [])
+
+
+def test_model_trims_list_sorted_spellings_per_model() -> None:
+    rows = uv.model_trims()
+    assert rows
+    assert [row["model_id"] for row in rows] == sorted({row["model_id"] for row in rows})
+    for row in rows:
+        assert set(row) == {"model_id", "trims"}
+        assert row["trims"]
+        assert row["trims"] == sorted(set(row["trims"]))
+        assert all(t == t.strip() and t and t != "Not Applicable" for t in row["trims"])
+
+
+@pytest.mark.parametrize(
+    ("make", "model", "trims"),
+    [
+        ("Cadillac", "CTS", {"V", "V Series", "V-Series"}),
+        ("Ford", "Mustang", {"GT"}),
+        ("Toyota", "C-HR", {"XLE/XLE Premium"}),
+    ],
+)
+def test_model_trims_keep_vpics_spellings(make: str, model: str, trims: set[str]) -> None:
+    assert trims <= set(_trims_of(_model_id(make, model)))
+
+
+def test_model_trims_hold_every_trim_a_cover_vin_decodes() -> None:
+    held = {row["model_id"]: set(row["trims"]) for row in uv.model_trims()}
+    decoded = 0
+    for vin in uv.cover_vins():
+        elements = {e["element_id"]: e for e in uv.decode(vin, full=True)["elements"]}
+        if 28 not in elements or 38 not in elements:
+            continue
+        trim = release_gate.trim_of(elements[38]["value"])
+        if trim is None:
+            continue
+        decoded += 1
+        model_id = int(elements[28]["attribute_id"])
+        assert trim in held.get(model_id, set()), f"{vin}: model {model_id} trim {trim!r}"
+    assert decoded

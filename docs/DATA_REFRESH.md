@@ -64,8 +64,8 @@ oracle onto the new dump, re-freezes `tests/parity_corpus.json`, and gates:
   passing silently.
 
 - **pytest / cargo** — the offline suites. `tests/test_tables.py` reads the
-  new month's tables whole through `ultravin.lookup`, `models`, `model_bodies`
-  and `wmis`, so a WMI row vPIC holds wrong (a duplicate, a missing
+  new month's tables whole through `ultravin.lookup`, `models`, `model_bodies`,
+  `model_trims` and `wmis`, so a WMI row vPIC holds wrong (a duplicate, a missing
   manufacturer or vehicle type, an unknown truck type, a VIN schema whose years
   run backwards) fails here,
   naming the WMI.
@@ -155,6 +155,13 @@ names that model and that body, in a span that holds the VIN's model year. A
 row with no body never holds a decoded body. The gate prints each VIN outside
 `model_bodies()` with its model, body and year, and exits 1.
 
+The gate checks the wheel's `model_trims()` the same way. Each VIN that
+decodes to a model, a trim and a model year must find that trim in the
+model's list, spelled as `model_trims()` lists it. A VIN with no model year
+isn't checked, because it decodes through every VIN schema of its WMI at
+once. A blank trim and `Not Applicable` aren't checked either. The gate prints
+each VIN outside `model_trims()` with its model and trim, and exits 1.
+
 Each difference prints its VIN, element, field and both answers, and the gate
 exits 1. A VIN that the oracle crashes on is skipped only when
 `scripts/known_problems.json` registers it as an `oracle-crash`. Any other crash
@@ -162,7 +169,7 @@ fails the gate. The gate also fails when it compares no VIN, and when the
 decodes come from this repository instead of the installed wheel. It also fails
 when no VIN decodes to a model and a body. Exit 0 means that the gate compared
 at least one VIN, found no difference, and found every decoded model and body
-in `model_bodies()`.
+in `model_bodies()` and every decoded model and trim in `model_trims()`.
 
 ## A failed statement stops the oracle load
 
